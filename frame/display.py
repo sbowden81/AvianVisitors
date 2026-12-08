@@ -363,24 +363,44 @@ def frame_url(url, bird_names):
 
 
 # --- run --------------------------------------------------------------------
-def obtain_image(cfg, species=None, bundle=None, *, capture=None):
-    bundle_options = (
-        {}
-        if bundle is None
-        else {
+def _art_revision(bundle, overlay):
+    if bundle is not None:
+        return getattr(bundle, "effective_revision", None) or bundle.reference.get(
+            "selection_revision", bundle.reference["revision"]
+        )
+    if overlay is not None:
+        return "custom:" + overlay.revision
+    return None
+
+
+def _drawable_slugs(cfg, bundle, overlay):
+    if bundle is not None:
+        return bundle.drawable_slugs
+    if overlay is not None and cfg.get("species_source") == "birdweather":
+        import birdweather
+        return birdweather.drawable_slugs() | overlay.drawable_slugs
+    return None
+
+
+def obtain_image(cfg, species=None, bundle=None, *, overlay=None, capture=None):
+    if bundle is not None:
+        bundle_options = {
             "cutout_resolver": bundle.resolve,
             "dims_path": bundle.dims_path,
             "masks_path": bundle.masks_path,
             "bundle_assets": bundle.assets_response,
         }
-    )
+    elif overlay is not None:
+        bundle_options = {"custom_overlay": overlay}
+    else:
+        bundle_options = {}
     if cfg.get("species_source") == "birdweather":
         from shoot import shoot_birdweather
         if species is None:  # gate skipped (--no-signature): fetch the list to render
             species = fetch_species(
                 cfg,
                 _auth(cfg),
-                drawable=None if bundle is None else bundle.drawable_slugs,
+                drawable=_drawable_slugs(cfg, bundle, overlay),
             )
         out = os.path.join(os.path.expanduser(cfg["cache"]), "frame.png")
         os.makedirs(os.path.dirname(out), exist_ok=True)
@@ -399,9 +419,9 @@ def obtain_image(cfg, species=None, bundle=None, *, capture=None):
               user=cfg["basic_user"], password=cfg["basic_pass"], window_hours=cfg["hours"],
               bird_names=cfg["bird_names"], capture=capture, **bundle_options)
         return Image.open(out).convert("RGB")
-    if bundle is not None:
+    if bundle is not None or overlay is not None:
         raise ValueError(
-            "an active illustration bundle requires local or BirdWeather render mode"
+            "an active illustration bundle or custom illustrations require local or BirdWeather render mode"
         )
     src = cfg["image_url"] or cfg["image"]
     if not src:
@@ -421,24 +441,24 @@ def run(cfg, preview=None, force=False, use_signature=True, mat_box=False):
     sig = None
     species = None
     try:
-        from bundle_runtime import active_bundle
-        bundle = active_bundle(cfg.get("bundle_root"))
+        import bundle_runtime
+        bundle = bundle_runtime.active_bundle(cfg.get("bundle_root"))
+        overlay = None if bundle is not None else bundle_runtime.custom_overlay(cfg.get("bundle_root"))
     except Exception as error:
         print(f"active bundle validation failed: {error}", file=sys.stderr)
         return False
+    art_rev = _art_revision(bundle, overlay)
     if use_signature:
         try:
             species = fetch_species(
                 cfg,
                 _auth(cfg),
-                drawable=None if bundle is None else bundle.drawable_slugs,
+                drawable=_drawable_slugs(cfg, bundle, overlay),
             )
             scope = birdweather_signature_scope(cfg) if cfg.get("species_source") == "birdweather" else ""
             sig = signature(species, scope)
-            if bundle is not None:
-                sig = hashlib.sha256(
-                    (sig + ":" + bundle.reference.get("selection_revision", bundle.reference["revision"])).encode()
-                ).hexdigest()[:16]
+            if art_rev is not None:
+                sig = hashlib.sha256((sig + ":" + art_rev).encode()).hexdigest()[:16]
         except Exception as e:
             print(f"signature fetch failed: {e}", file=sys.stderr)  # treat as no change
     heal_due = now - state.get("last_refresh", 0) >= cfg["heal_hours"] * 3600
@@ -454,14 +474,15 @@ def run(cfg, preview=None, force=False, use_signature=True, mat_box=False):
 
     try:
         capture = {}
-        img = fit_panel(obtain_image(cfg, species, bundle, capture=capture))
+        obtain_kw = {"capture": capture}
+        if overlay is not None:
+            obtain_kw["overlay"] = overlay
+        img = fit_panel(obtain_image(cfg, species, bundle, **obtain_kw))
         if "species" in capture:
             scope = birdweather_signature_scope(cfg) if cfg.get("species_source") == "birdweather" else ""
             sig = signature(capture["species"], scope)
-            if bundle is not None:
-                sig = hashlib.sha256(
-                    (sig + ":" + bundle.reference.get("selection_revision", bundle.reference["revision"])).encode()
-                ).hexdigest()[:16]
+            if art_rev is not None:
+                sig = hashlib.sha256((sig + ":" + art_rev).encode()).hexdigest()[:16]
     except Exception as e:
         print(f"could not get image: {e}", file=sys.stderr)  # keep last panel image
         return False

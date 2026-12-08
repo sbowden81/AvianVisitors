@@ -9090,6 +9090,8 @@
   }
   function lockVisibleGenerateForAuth() {
     if (genPollT) { clearTimeout(genPollT); genPollT = null; }
+    var exportBtn = document.getElementById('modalExportArt');
+    if (exportBtn) exportBtn.hidden = true;
     var btn = document.getElementById('modalGenerate');
     if (!btn || btn.hidden) return;
     var interrupted = activeGenerate && activeGenerate.btn === btn
@@ -9099,6 +9101,13 @@
       : 'unlock in menu to generate', false);
   }
   function resumeVisibleGenerateAfterAuth() {
+    var exportBtn = document.getElementById('modalExportArt');
+    if (exportBtn && activePostcardSci) {
+      var slug = slugify(activePostcardSci);
+      var hasArt = tablesReady && !!(DIMS[slug] || DIMS[slug + '-2']);
+      exportBtn.hidden = !hasArt;
+      if (hasArt) genBtnState(exportBtn, 'export art', false);
+    }
     var btn = document.getElementById('modalGenerate');
     if (!btn || btn.hidden) return;
     if (activeGenerate && activeGenerate.btn === btn
@@ -9202,6 +9211,54 @@
         if (stillThere()) genBtnState(btn, 'failed, try again', false);
       });
   }
+  (function wireExportArt() {
+    var btn = document.getElementById('modalExportArt');
+    if (!btn) return;
+    btn.addEventListener('click', function () {
+      var sci = (document.getElementById('modalSci').textContent || '').trim();
+      if (!sci) return;
+      if (adminAccessState !== 'unlocked') {
+        openDd();
+        focusEl(document.getElementById('lockPass'));
+        return;
+      }
+      var stillThere = function () {
+        return (document.getElementById('modalSci').textContent || '').trim() === sci;
+      };
+      genBtnState(btn, 'exporting...', true);
+      var url = './avian/api/export.php?what=illustration&sci=' + encodeURIComponent(sci);
+      adminFetch(url, { method: 'GET', credentials: 'same-origin' }).then(function (response) {
+        if (!response.ok) {
+          return response.json().catch(function () { return {}; }).then(function (body) {
+            throw new Error((body && body.error) || 'export failed');
+          });
+        }
+        return response.blob();
+      }).then(function (blob) {
+        var objectUrl = URL.createObjectURL(blob);
+        var link = document.createElement('a');
+        link.href = objectUrl;
+        link.download = slugify(sci) + '.zip';
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        setTimeout(function () { URL.revokeObjectURL(objectUrl); }, 10000);
+        if (stillThere()) {
+          genBtnState(btn, 'exported', false);
+          setTimeout(function () {
+            if (stillThere() && btn.textContent === 'exported') genBtnState(btn, 'export art', false);
+          }, 2500);
+        }
+      }).catch(function (error) {
+        if (!stillThere()) return;
+        if (adminAuthCancelled(error)) {
+          genBtnState(btn, 'export art', false);
+          return;
+        }
+        genBtnState(btn, 'export failed', false);
+      });
+    });
+  })();
   (function wireGenerate() {
     var btn = document.getElementById('modalGenerate');
     if (!btn) return;
@@ -9524,11 +9581,13 @@
     var img = document.getElementById('modalImg');
     var artwork = document.getElementById('modalArtwork');
     var genBtn = document.getElementById('modalGenerate');
+    var exportBtn = document.getElementById('modalExportArt');
     var poseToggle = document.getElementById('modalPoseToggle');
     var poseBtns = configurePostcardChoices(sci);
     var speciesSlug = slugify(sci);
     var needsArt = tablesReady && !DIMS[speciesSlug] && !DIMS[speciesSlug + '-2'];
     var canGenerateArt = needsArt && ACTIVE_BUNDLE.included;
+    var canExportArt = tablesReady && !needsArt && adminAccessState === 'unlocked';
 
     // Reset the visual synchronously. A confirmed missing illustration is a
     // deliberate egg-nest state, not a failed image request; this also means
@@ -9544,6 +9603,10 @@
       if (canGenerateArt) genBtnState(genBtn,
         adminAccessState === 'unlocked' ? 'generate image' : 'unlock in menu to generate',
         false);
+    }
+    if (exportBtn) {
+      exportBtn.hidden = !canExportArt;
+      if (canExportArt) genBtnState(exportBtn, 'export art', false);
     }
 
     var imageReady;
@@ -10252,72 +10315,6 @@
 
   var educatorState = null;
   var educatorStateRequest = 0;
-  var educatorEditing = null;
-  var educatorPendingState = null;
-  var educatorActionBusy = false;
-  var educatorElapsedTimer = null;
-  var educatorStatusMessage = '';
-  var educatorStatusError = false;
-  var educatorFocusSelector = '';
-  var educatorStartDraft = '';
-  var educatorFolderDraft = '';
-  var educatorFolderComposerOpen = false;
-  var educatorLiveWide = false;
-  var educatorLiveWideQuery = window.matchMedia ? window.matchMedia('(min-width: 901px)') : null;
-  var EDUCATOR_EXPANDED_KEY = 'bird:educatorFoldersExpanded:v2';
-  var educatorExpandedFolders = Object.create(null);
-  var educatorExpandedFoldersLoaded = false;
-  var educatorActionMenuState = null;
-  var educatorMoveState = null;
-  var educatorCaptureArchive = Object.create(null);
-  var educatorCaptureOrder = [];
-  var educatorCapturePage = { total: 0, more: false, next_cursor: null };
-  var educatorCaptureArchiveRevision = null;
-  var educatorOlderBusy = false;
-  var educatorAcceptedSignature = '';
-  var EDUCATOR_COUNT_BATCH_MAX = 8;
-  var EDUCATOR_COUNT_RETRY_MS = 60000;
-  var EDUCATOR_COUNT_CACHE_TTL_MS = 60000;
-  var EDUCATOR_COUNT_UNAVAILABLE_TTL_MS = 5 * 60000;
-  var educatorCountCache = Object.create(null);
-  var educatorCountAttempted = Object.create(null);
-  var educatorCountObserver = null;
-  var educatorCountRoot = null;
-  var educatorCountFallbackHandler = null;
-  var educatorCountFallbackTimer = null;
-  var educatorCountExpiryTimer = null;
-  var educatorCountQueue = Object.create(null);
-  var educatorCountRequest = null;
-  var educatorCountGeneration = 0;
-
-  function validEducatorFolderKey(value) {
-    return validEducatorId(value) && value.indexOf('f_') === 0;
-  }
-  function loadEducatorExpandedFolders() {
-    var expanded = Object.create(null);
-    try {
-      var saved = JSON.parse(readLS(EDUCATOR_EXPANDED_KEY, '[]'));
-      if (!Array.isArray(saved)) return expanded;
-      saved.slice(0, 512).forEach(function (id) {
-        if (validEducatorFolderKey(id)) expanded[id] = true;
-      });
-    } catch (error) { }
-    return expanded;
-  }
-  function authorizeEducatorFolderPreferences() {
-    if (educatorExpandedFoldersLoaded) return;
-    educatorExpandedFolders = loadEducatorExpandedFolders();
-    educatorExpandedFoldersLoaded = true;
-  }
-  function suspendEducatorFolderPreferences() {
-    educatorExpandedFolders = Object.create(null);
-    educatorExpandedFoldersLoaded = false;
-    removeLS(EDUCATOR_EXPANDED_KEY);
-  }
-  function educatorFolderKey(id) {
-    return validEducatorFolderKey(id) ? id : '';
-  }
-  function educatorFolderIsCollapsed(id) {
     return !educatorExpandedFolders[educatorFolderKey(id)];
   }
   function setEducatorFolderCollapsed(id, collapsed) {
@@ -14818,6 +14815,8 @@
     });
     var generate = document.getElementById('modalGenerate');
     if (generate) generate.hidden = true;
+    var exportArt = document.getElementById('modalExportArt');
+    if (exportArt) exportArt.hidden = true;
     clearSciHash();
     activePostcardSci = '';
     activePostcardEducatorScope = '';

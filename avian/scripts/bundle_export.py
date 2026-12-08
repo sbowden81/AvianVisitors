@@ -370,24 +370,62 @@ def _open_illustration_directory(path: Path) -> tuple[int, os.stat_result, Path]
     return descriptor, opened, root
 
 
+def _resolve_species_filter(species_filter: Sequence[str] | None) -> dict[str, str] | None:
+    if not species_filter:
+        return None
+    wanted: dict[str, str] = {}
+    for raw in species_filter:
+        name = _validated_scientific(raw, "species filter")
+        slug = _scientific_slug(name)
+        if slug in wanted and wanted[slug] != name:
+            raise ExportError("species filter maps one filename slug to multiple species")
+        wanted[slug] = name
+    if len(wanted) > MAX_SPECIES:
+        raise ExportError("species filter exceeds hosted bundle limits")
+    return wanted
+
+
+def _parse_inventory_filename(
+    name: str,
+    taxonomy: dict[str, tuple[str, str | None]],
+    wanted_slugs: dict[str, str] | None,
+) -> tuple[str, str] | None:
+    if not name.lower().endswith(".png"):
+        return None
+    if not SOURCE_NAME.fullmatch(name):
+        if wanted_slugs is not None:
+            return None
+        raise ExportError(f"illustration filename is not canonical: {name}")
+    stem = name[:-4]
+    pose = "flight" if stem.endswith("-2") else "perched"
+    slug = stem[:-2] if pose == "flight" else stem
+    if wanted_slugs is not None:
+        return (slug, pose) if slug in wanted_slugs else None
+    if slug not in taxonomy:
+        raise ExportError(f"illustration has no trusted taxonomy mapping: {name}")
+    return slug, pose
+
+
 def _source_inventory(
     directory_fd: int,
     taxonomy: dict[str, tuple[str, str | None]],
+    wanted_slugs: dict[str, str] | None = None,
 ) -> tuple[list[tuple[str, str, str]], dict[str, tuple[int, int, int, int, int]], int]:
     sources: list[tuple[str, str, str]] = []
     identities: dict[str, tuple[int, int, int, int, int]] = {}
     total_bytes = 0
     seen_poses: set[tuple[str, str]] = set()
+    found_slugs: set[str] = set()
     try:
         with os.scandir(directory_fd) as entries:
             for count, entry in enumerate(entries, start=1):
                 if count > MAX_SOURCE_ENTRIES:
                     raise ExportError("illustration directory contains too many entries")
                 name = entry.name
-                if not name.lower().endswith(".png"):
+                parsed = _parse_inventory_filename(name, taxonomy, wanted_slugs)
+                if parsed is None:
                     continue
-                if not SOURCE_NAME.fullmatch(name):
-                    raise ExportError(f"illustration filename is not canonical: {name}")
+                slug, pose = parsed
                 try:
                     info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
                 except OSError as exc:
@@ -396,15 +434,11 @@ def _source_inventory(
                     raise ExportError(f"illustration must be a regular non-symlink file: {name}")
                 if info.st_size < 1 or info.st_size > MAX_OBJECT_BYTES:
                     raise ExportError(f"illustration is empty or exceeds 4 MiB: {name}")
-                stem = name[:-4]
-                pose = "flight" if stem.endswith("-2") else "perched"
-                slug = stem[:-2] if pose == "flight" else stem
-                if slug not in taxonomy:
-                    raise ExportError(f"illustration has no trusted taxonomy mapping: {name}")
                 key = (slug, pose)
                 if key in seen_poses:
                     raise ExportError(f"illustration repeats a canonical species pose: {name}")
                 seen_poses.add(key)
+                found_slugs.add(slug)
                 sources.append((name, slug, pose))
                 identities[name] = _identity(info)
                 total_bytes += info.st_size
@@ -414,6 +448,10 @@ def _source_inventory(
         raise
     except OSError as exc:
         raise ExportError("illustration directory cannot be enumerated safely") from exc
+    if wanted_slugs is not None:
+        missing = sorted(name for slug, name in wanted_slugs.items() if slug not in found_slugs)
+        if missing:
+            raise ExportError(f"no local illustration found for: {', '.join(missing)}")
     if not sources:
         raise ExportError("the local illustration library contains no top-level PNGs")
     sources.sort()
@@ -618,22 +656,31 @@ def _license_bytes() -> bytes:
     ).encode("utf-8")
 
 
-def _manifest(species: list[dict]) -> tuple[dict, bytes]:
+def _manifest(species: list[dict], *, filtered: bool = False) -> tuple[dict, bytes]:
     identity_bytes = json.dumps(
         species, ensure_ascii=False, separators=(",", ":"), sort_keys=True
     ).encode("utf-8")
     pack_id = "local-station-" + hashlib.sha256(identity_bytes).hexdigest()[:32]
+    pack_name = "Japanese Woodblock - Local Station"
+    coverage_label = "Local station illustration library"
+    if filtered and len(species) == 1:
+        sci = species[0]["scientific_name"]
+        pack_name = f"Japanese Woodblock - {sci}"[:90]
+        coverage_label = f"Single-species export ({sci})"[:90]
+    elif filtered:
+        pack_name = f"Japanese Woodblock - {len(species)} species"
+        coverage_label = f"Selected species export ({len(species)} species)"
     manifest = {
         "format": FORMAT,
         "format_version": FORMAT_VERSION,
         "id": pack_id,
         "version": VERSION,
-        "name": "Japanese Woodblock - Local Station",
+        "name": pack_name,
         "description": "Local station illustration library exported for review and sharing.",
         "style": {"id": "japanese-woodblock", "name": "Japanese Woodblock"},
         "coverage": {
             "type": "selection",
-            "label": "Local station illustration library",
+            "label": coverage_label,
             "region_codes": [],
         },
         "species": species,
@@ -695,11 +742,12 @@ def _output_path(value: Path, illustrations: Path, protected: Sequence[Path]) ->
     return output, parent
 
 
-def _ensure_disk_space(parent: Path) -> None:
+def _ensure_disk_space(parent: Path, required_bytes: int | None = None) -> None:
     # A small, highly compressed source PNG can canonicalize into a much larger
     # RGBA PNG.  Source byte counts therefore cannot bound the staged ZIP.  Keep
     # room for the full hosted archive ceiling and a post-write safety floor.
-    if shutil.disk_usage(parent).free < MAX_ARCHIVE_BYTES + FREE_SPACE_FLOOR:
+    needed = (MAX_ARCHIVE_BYTES + FREE_SPACE_FLOOR) if required_bytes is None else required_bytes
+    if shutil.disk_usage(parent).free < needed:
         raise ExportError("not enough free disk space to export this bundle safely")
 
 
@@ -786,8 +834,11 @@ def export_bundle(
     common_names: Path | None,
     output: Path,
     generation_lock: Path,
+    *,
+    species_filter: Sequence[str] | None = None,
 ) -> dict:
     illustration_root = _directory(illustrations, "illustration")
+    wanted_slugs = _resolve_species_filter(species_filter)
     taxonomy = load_taxonomy(catalogs, labels, common_names)
     output, output_parent = _output_path(
         output,
@@ -798,8 +849,11 @@ def export_bundle(
     with generation_snapshot_lock(generation_lock):
         directory_fd, directory_identity, _ = _open_illustration_directory(illustration_root)
         try:
-            sources, identities, _ = _source_inventory(directory_fd, taxonomy)
-            _ensure_disk_space(output_parent)
+            sources, identities, _ = _source_inventory(directory_fd, taxonomy, wanted_slugs=wanted_slugs)
+            required_space = None
+            if wanted_slugs is not None:
+                required_space = min(MAX_ARCHIVE_BYTES, len(sources) * MAX_OBJECT_BYTES + 16 * 1024 * 1024) + FREE_SPACE_FLOOR
+            _ensure_disk_space(output_parent, required_space)
             descriptor, stage_name = tempfile.mkstemp(
                 prefix=f".{output.name}.", suffix=".tmp", dir=output_parent
             )
@@ -841,8 +895,11 @@ def export_bundle(
                             if os.fstat(stage_handle.fileno()).st_size > MAX_ARCHIVE_BYTES:
                                 raise ExportError("export archive exceeds 768 MiB")
                         species: list[dict] = []
-                        for slug in sorted(species_poses, key=lambda item: taxonomy[item][0]):
-                            scientific, common = taxonomy[slug]
+                        for slug in sorted(
+                            species_poses,
+                            key=lambda item: taxonomy[item][0] if item in taxonomy else wanted_slugs[item],
+                        ):
+                            scientific, common = taxonomy[slug] if slug in taxonomy else (wanted_slugs[slug], None)
                             poses = species_poses[slug]
                             ordered = [poses[key] for key in ("perched", "flight") if key in poses]
                             bird: dict = {"scientific_name": scientific, "poses": ordered}
@@ -851,7 +908,7 @@ def export_bundle(
                             species.append(bird)
                         if len(species) > MAX_SPECIES:
                             raise ExportError("illustration library exceeds the hosted species limit")
-                        manifest, manifest_bytes = _manifest(species)
+                        manifest, manifest_bytes = _manifest(species, filtered=wanted_slugs is not None)
                         archive.writestr(_zip_info(LICENSE_FILE), _license_bytes())
                         archive.writestr(_zip_info("manifest.json"), manifest_bytes)
                     _recheck_inventory(directory_fd, directory_identity, identities)
@@ -916,6 +973,185 @@ def export_bundle(
     }
 
 
+def _pose_suffix_from_id(pose_id: str) -> str:
+    if pose_id == "perched" or pose_id == "variant-1":
+        return ""
+    if pose_id == "flight":
+        return "-2"
+    if pose_id.startswith("variant-") and pose_id[8:].isdigit():
+        return "-" + pose_id[8:]
+    raise ExportError(f"unsupported pose id: {pose_id}")
+
+
+def _pose_sort_key(pose_id: str) -> tuple[int, int]:
+    if pose_id == "perched":
+        return (0, 1)
+    if pose_id == "flight":
+        return (0, 2)
+    if pose_id.startswith("variant-") and pose_id[8:].isdigit():
+        return (1, int(pose_id[8:]))
+    return (2, 0)
+
+
+def _active_pack_dir(bundle_root: Path, active: dict) -> Path:
+    pack_dir = _directory(bundle_root / "packs" / str(active["id"]) / str(active["version"]), "active bundle")
+    selection_rev = active.get("selection_revision")
+    if isinstance(selection_rev, str) and selection_rev:
+        return _directory(pack_dir / "selections" / selection_rev, "active bundle selection")
+    return pack_dir
+
+
+def _active_bundle_metadata(pack_dir: Path) -> tuple[dict, dict[str, str]]:
+    manifest = _read_json(pack_dir / "manifest.json", "active bundle manifest", MAX_MANIFEST_BYTES)
+    common_by_slug: dict[str, str] = {}
+    for bird in manifest.get("species") or []:
+        if isinstance(bird, dict) and isinstance(bird.get("scientific_name"), str):
+            com = _validated_common(bird.get("common_name"))
+            if com:
+                common_by_slug[_scientific_slug(bird["scientific_name"])] = com
+    return manifest, common_by_slug
+
+
+def _build_active_bundle_manifest(
+    source_manifest: dict,
+    active: dict,
+    species_rows: list[dict],
+    spdx: str,
+    license_file: str,
+    use_v2: bool,
+) -> tuple[dict, bytes]:
+    identity_bytes = json.dumps(species_rows, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    pack_id = "local-station-" + hashlib.sha256(identity_bytes).hexdigest()[:32]
+    style = source_manifest.get("style") or {"id": "japanese-woodblock", "name": "Japanese Woodblock"}
+    base_name = str(active.get("name") or style.get("name") or "Bundle")
+    if len(species_rows) == 1:
+        title = f"{base_name} - {species_rows[0]['scientific_name']}"[:90]
+    else:
+        title = f"{base_name} - {len(species_rows)} species"[:90]
+    manifest: dict = {
+        "format": FORMAT,
+        "format_version": 2 if use_v2 else 1,
+        "id": pack_id,
+        "version": VERSION,
+        "name": title,
+        "description": "Single-species illustration export from active station bundle.",
+        "style": {"id": str(style["id"]), "name": str(style["name"])},
+        "coverage": {"type": "selection", "label": title, "region_codes": []},
+        "species": species_rows,
+        "license": {"spdx": spdx, "file": license_file},
+        "attribution": source_manifest.get("attribution") or {"creator": "Avian Visitors and station owner"},
+    }
+    if isinstance(source_manifest.get("provenance"), dict):
+        manifest["provenance"] = source_manifest["provenance"]
+    encoded = (json.dumps(manifest, ensure_ascii=False, separators=(",", ":"), sort_keys=True) + "\n").encode("utf-8")
+    return manifest, encoded
+
+
+def _write_active_bundle_species_archive(
+    archive: zipfile.ZipFile,
+    root: Path,
+    assets: dict,
+    wanted_slugs: dict[str, str],
+    common_by_slug: dict[str, str],
+) -> list[dict]:
+    species_rows: list[dict] = []
+    for slug in sorted(wanted_slugs, key=lambda item: wanted_slugs[item]):
+        sci = wanted_slugs[slug]
+        poses_out: list[dict] = []
+        for pose_id in sorted(assets[slug], key=_pose_sort_key):
+            obj = assets[slug][pose_id]
+            sha = str(obj["sha256"])
+            size = int(obj["bytes"])
+            obj_path = root / "objects" / "sha256" / sha[:2] / f"{sha}.png"
+            data = _read_regular(obj_path, f"bundle object {sha[:12]}", MAX_OBJECT_BYTES)
+            if len(data) != size or hashlib.sha256(data).hexdigest() != sha:
+                raise ExportError("active bundle illustration checksum is incorrect")
+            member_name = f"{slug}{_pose_suffix_from_id(pose_id)}.png"
+            _preflight_png(data, member_name)
+            member = f"illustrations/{member_name}"
+            archive.writestr(_zip_info(member), data)
+            poses_out.append({"id": pose_id, "file": member, "sha256": sha, "bytes": size})
+        row: dict = {"scientific_name": sci, "poses": poses_out}
+        if slug in common_by_slug:
+            row["common_name"] = common_by_slug[slug]
+        species_rows.append(row)
+    return species_rows
+
+
+def export_active_bundle_species(
+    bundle_root: Path,
+    species_filter: Sequence[str],
+    output: Path,
+) -> dict:
+    root = _directory(bundle_root, "bundle root")
+    wanted_slugs = _resolve_species_filter(species_filter)
+    if not wanted_slugs:
+        raise ExportError("at least one --species is required for --bundle-root export")
+    output, output_parent = _output_path(output, root, ())
+    state = _read_json(root / "active.json", "active bundle state", MAX_MANIFEST_BYTES)
+    active = state.get("active")
+    if not isinstance(active, dict) or active.get("included") is not False:
+        raise ExportError("no external bundle is active")
+    pack_dir = _active_pack_dir(root, active)
+    index = _read_json(pack_dir / "index.json", "active bundle index", MAX_MANIFEST_BYTES)
+    assets = index.get("assets")
+    if not isinstance(assets, dict):
+        raise ExportError("active bundle index is invalid")
+    source_manifest, common_by_slug = _active_bundle_metadata(pack_dir)
+    missing = sorted(name for slug, name in wanted_slugs.items() if slug not in assets)
+    if missing:
+        raise ExportError(f"no illustration in active bundle for: {', '.join(missing)}")
+
+    use_v2 = any(pose_id.startswith("variant-") for slug in wanted_slugs for pose_id in assets[slug])
+    spdx = str((source_manifest.get("license") or {}).get("spdx") or LICENSE_SPDX)
+    license_file = f"LICENSES/{spdx}.txt"
+    license_bytes = f"SPDX-License-Identifier: {spdx}\nExported from Avian Visitors bundle.\n".encode("utf-8")
+    total_poses = sum(len(assets[slug]) for slug in wanted_slugs)
+    _ensure_disk_space(output_parent, min(MAX_ARCHIVE_BYTES, total_poses * MAX_OBJECT_BYTES + 16 * 1024 * 1024) + FREE_SPACE_FLOOR)
+    descriptor, stage_name = tempfile.mkstemp(prefix=f".{output.name}.", suffix=".tmp", dir=output_parent)
+    stage: Path | None = Path(stage_name)
+    try:
+        try:
+            os.fchmod(descriptor, 0o600)
+        except BaseException:
+            os.close(descriptor)
+            raise
+        with os.fdopen(descriptor, "w+b") as stage_handle:
+            with zipfile.ZipFile(stage_handle, "w", compression=zipfile.ZIP_STORED, allowZip64=False) as archive:
+                species_rows = _write_active_bundle_species_archive(archive, root, assets, wanted_slugs, common_by_slug)
+                manifest, manifest_bytes = _build_active_bundle_manifest(
+                    source_manifest, active, species_rows, spdx, license_file, use_v2
+                )
+                archive.writestr(_zip_info(license_file), license_bytes)
+                archive.writestr(_zip_info("manifest.json"), manifest_bytes)
+            stage_handle.flush()
+            os.fsync(stage_handle.fileno())
+            stage_handle.seek(0)
+            digest = hashlib.sha256()
+            while chunk := stage_handle.read(IO_CHUNK):
+                digest.update(chunk)
+        os.replace(stage, output)
+        stage = None
+        _fsync_directory(output_parent)
+    finally:
+        if stage is not None:
+            with contextlib.suppress(FileNotFoundError):
+                stage.unlink()
+    return {
+        "ok": True,
+        "id": manifest["id"],
+        "version": manifest["version"],
+        "name": manifest["name"],
+        "region": manifest["coverage"]["label"],
+        "style": manifest["style"]["name"],
+        "species": len(species_rows),
+        "objects": total_poses,
+        "license": spdx,
+        "archive_sha256": digest.hexdigest(),
+        "archive": str(output),
+    }
+
+
 def _default_existing(paths: Sequence[Path]) -> list[Path]:
     return [path for path in paths if path.exists() and not path.is_symlink()]
 
@@ -944,6 +1180,8 @@ def main() -> int:
     parser.add_argument("--label-file", action="append", type=Path, default=[])
     parser.add_argument("--common-names", type=Path)
     parser.add_argument("--generation-lock", type=Path, default=DEFAULT_GENERATION_LOCK)
+    parser.add_argument("--species", action="append", default=[], help="export only the named scientific species")
+    parser.add_argument("--bundle-root", type=Path, help="export --species from the active external bundle store")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     catalogs = args.catalog or _default_existing(DEFAULT_CATALOGS)
@@ -954,14 +1192,18 @@ def main() -> int:
         common_names = DEFAULT_COMMON_NAMES if DEFAULT_COMMON_NAMES.exists() else None
     try:
         with _interruptible_export():
-            result = export_bundle(
-                args.illustrations,
-                catalogs,
-                labels,
-                common_names,
-                args.output,
-                args.generation_lock,
-            )
+            if args.bundle_root is not None:
+                result = export_active_bundle_species(args.bundle_root, args.species, args.output)
+            else:
+                result = export_bundle(
+                    args.illustrations,
+                    catalogs,
+                    labels,
+                    common_names,
+                    args.output,
+                    args.generation_lock,
+                    species_filter=args.species or None,
+                )
         print(json.dumps(result, separators=(",", ":")))
         return 0
     except ExportError as exc:

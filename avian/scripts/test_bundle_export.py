@@ -798,6 +798,95 @@ class BundleExportTests(unittest.TestCase):
         self.assertEqual((checked["species"], checked["objects"]), (1, 2))
         self.assertEqual(list(self.root.glob("avian-bundle-*")), [])
 
+    def test_single_species_filter_exports_only_requested_bird(self) -> None:
+        self._write_image(self.illustrations / "corvus-corax.png", 19)
+        output, result = self._export(
+            self.root / "corvus-corax.zip",
+            species_filter=["Corvus corax"],
+        )
+        self.assertTrue(result["ok"])
+        self.assertEqual((result["species"], result["objects"]), (1, 1))
+        self.assertIn("Corvus corax", result["name"])
+        with zipfile.ZipFile(output) as archive:
+            self.assertEqual(archive.namelist(), [
+                "illustrations/corvus-corax.png",
+                exporter.LICENSE_FILE,
+                "manifest.json",
+            ])
+            manifest = json.loads(archive.read("manifest.json"))
+            self.assertEqual(len(manifest["species"]), 1)
+            self.assertEqual(manifest["species"][0]["scientific_name"], "Corvus corax")
+            self.assertEqual(manifest["species"][0]["common_name"], "Common Raven")
+
+        with self.assertRaises(exporter.ExportError):
+            self._export(self.root / "missing.zip", species_filter=["Cardinalis cardinalis"])
+
+    def test_export_active_bundle_species_from_external_store(self) -> None:
+        store = self.root / "external_bundles"
+        png_path = self.root / "src-bird.png"
+        self._write_image(png_path, 42, metadata=False)
+        png_bytes = png_path.read_bytes()
+        digest = hashlib.sha256(png_bytes).hexdigest()
+        obj_dir = store / "objects" / "sha256" / digest[:2]
+        obj_dir.mkdir(parents=True)
+        (obj_dir / f"{digest}.png").write_bytes(png_bytes)
+
+        pack_dir = store / "packs" / "community-test" / "1.0.0"
+        pack_dir.mkdir(parents=True)
+        (store / "active.json").write_text(json.dumps({
+            "schema_version": 1,
+            "active": {
+                "id": "community-test",
+                "version": "1.0.0",
+                "revision": "a" * 64,
+                "included": False,
+                "name": "Community Test",
+            },
+            "previous": None,
+        }), encoding="utf-8")
+        (pack_dir / "index.json").write_text(json.dumps({
+            "schema_version": 1,
+            "id": "community-test",
+            "version": "1.0.0",
+            "revision": "a" * 64,
+            "assets": {
+                "corvus-corax": {
+                    "perched": {"sha256": digest, "bytes": len(png_bytes)},
+                },
+            },
+        }), encoding="utf-8")
+        (pack_dir / "manifest.json").write_text(json.dumps({
+            "format": exporter.FORMAT,
+            "format_version": 1,
+            "id": "community-test",
+            "version": "1.0.0",
+            "name": "Community Test",
+            "style": {"id": "test-ink", "name": "Test Ink"},
+            "coverage": {"type": "selection", "label": "Test", "region_codes": []},
+            "species": [{
+                "scientific_name": "Corvus corax",
+                "common_name": "Common Raven",
+                "poses": [{
+                    "id": "perched",
+                    "file": "illustrations/corvus-corax.png",
+                    "sha256": digest,
+                    "bytes": len(png_bytes),
+                }],
+            }],
+            "license": {"spdx": "CC-BY-4.0"},
+            "attribution": {"creator": "Test Creator"},
+        }), encoding="utf-8")
+
+        output = self.root / "external-single.zip"
+        result = exporter.export_active_bundle_species(store, ["Corvus corax"], output)
+        self.assertTrue(result["ok"])
+        self.assertEqual((result["species"], result["objects"]), (1, 1))
+        with zipfile.ZipFile(output) as archive:
+            manifest = json.loads(archive.read("manifest.json"))
+            self.assertEqual(manifest["species"][0]["scientific_name"], "Corvus corax")
+            self.assertEqual(manifest["species"][0]["common_name"], "Common Raven")
+            self.assertEqual(archive.read("illustrations/corvus-corax.png"), png_bytes)
+
 
 if __name__ == "__main__":
     unittest.main()

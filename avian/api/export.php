@@ -6,6 +6,8 @@
 //   ?what=detections            -> full detections table as CSV
 //   ?what=recordings            -> every extracted clip, one tar stream
 //   ?what=recordings&sci=X y    -> one species' clips, one tar stream
+//   ?what=bundle                -> full local illustration bundle ZIP
+//   ?what=illustration&sci=X y  -> one species' illustration ZIP for birdpic
 //
 // Everything streams: the CSV is written row by row off the SQLite
 // cursor and the tar comes straight from tar's stdout, so a Zero 2 W
@@ -411,6 +413,145 @@ if ($what === 'bundle') {
     fclose($stream);
     flock($exportLock, LOCK_UN);
     fclose($exportLock);
+    avian_bundle_export_cleanup($requestDir);
+    exit;
+}
+
+if ($what === 'illustration') {
+    avian_require_admin();
+    if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'GET') {
+        header('Allow: GET');
+        avian_bundle_export_fail('GET required', 405);
+    }
+    $extraKeys = array_diff(array_keys($_GET), ['what', 'sci']);
+    if ($extraKeys !== [] || !is_string($_GET['sci'] ?? null)) {
+        avian_bundle_export_fail('invalid illustration export request', 400);
+    }
+    $sci = trim($_GET['sci']);
+    if (preg_match('/\A[A-Z][A-Za-z-]{1,39}(?: [a-z][A-Za-z-]{1,39}){1,3}\z/D', $sci) !== 1) {
+        avian_bundle_export_fail('invalid scientific name', 400);
+    }
+    $slug = trim((string)preg_replace('/[^a-z0-9]+/', '-', strtolower($sci)), '-');
+    require_once __DIR__ . '/bundle-runtime.php';
+    $activeBundle = avian_bundle_active_state();
+    if ($activeBundle['status'] !== 'ok') {
+        avian_bundle_export_fail('active bundle state is unavailable', 503);
+    }
+    $bundleRoot = dirname(__DIR__, 2);
+    $script = "$bundleRoot/avian/scripts/bundle_export.py";
+    if (!is_file($script) || is_link($script) || !is_readable($script)) {
+        avian_bundle_export_fail('illustration exporter is unavailable', 503);
+    }
+    $python = avian_bundle_export_python($bundleRoot);
+    if ($python === null) {
+        avian_bundle_export_fail('illustration export runtime is unavailable', 503);
+    }
+    $requestDir = avian_bundle_export_request_dir();
+    if ($requestDir === null) {
+        avian_bundle_export_fail('could not create a private export directory', 503);
+    }
+    register_shutdown_function(static function () use ($requestDir): void {
+        avian_bundle_export_cleanup($requestDir);
+    });
+    $temporary = $requestDir . '/illustration.zip';
+    if (!empty($activeBundle['included'])) {
+        $illustrations = avian_bundle_export_test_path(
+            'AVIAN_EXPORT_ILLUSTRATIONS',
+            "$bundleRoot/avian/assets/illustrations"
+        );
+        $lock = avian_bundle_export_test_path(
+            'AVIAN_EXPORT_GENERATION_LOCK',
+            '/run/lock/avian-generation.lock'
+        );
+        $catalogOverride = avian_bundle_export_test_path('AVIAN_EXPORT_CATALOG', '');
+        $catalogs = $catalogOverride !== '' ? [$catalogOverride] : array_values(array_filter([
+            "$bundleRoot/avian/bundles/catalog-v1.json",
+            "$bundleRoot/assembled/site/public/catalog/bundles-v1.json",
+            "$bundleRoot/avian/scripts/bundle-taxonomy-v1.json",
+        ], static fn(string $path): bool => is_file($path) && !is_link($path)));
+        if (!is_dir($illustrations) || is_link($illustrations)
+            || !is_file($lock) || is_link($lock) || !$catalogs) {
+            avian_bundle_export_cleanup($requestDir);
+            avian_bundle_export_fail('local illustration library is unavailable', 409);
+        }
+        $command = [
+            $python,
+            '-I',
+            $script,
+            '--illustrations', $illustrations,
+            '--generation-lock', $lock,
+            '--species', $sci,
+            '--output', $temporary,
+        ];
+        foreach ($catalogs as $catalog) {
+            $command[] = '--catalog';
+            $command[] = $catalog;
+        }
+    } else {
+        $activeRoot = avian_bundle_root();
+        if ($activeRoot === '' || !is_dir($activeRoot) || is_link($activeRoot)) {
+            avian_bundle_export_cleanup($requestDir);
+            avian_bundle_export_fail('active bundle library is unavailable', 503);
+        }
+        $command = [
+            $python,
+            '-I',
+            $script,
+            '--bundle-root', $activeRoot,
+            '--species', $sci,
+            '--output', $temporary,
+        ];
+    }
+    ignore_user_abort(false);
+    set_time_limit(90);
+    $result = avian_bundle_export_process($command, 60);
+    $payload = json_decode(trim($result['stdout']), true);
+    if ($result['failed'] || $result['code'] !== 0 || !is_array($payload)
+        || ($payload['ok'] ?? false) !== true) {
+        avian_bundle_export_cleanup($requestDir);
+        $message = is_array($payload) && is_string($payload['error'] ?? null)
+            && strlen($payload['error']) <= 240
+            ? $payload['error'] : 'illustration export failed safely';
+        $status = str_contains($message, 'no local illustration') || str_contains($message, 'no illustration in active bundle') ? 404 : 409;
+        avian_bundle_export_fail($message, $status);
+    }
+    clearstatcache(true, $temporary);
+    $before = @lstat($temporary);
+    $stream = @fopen($temporary, 'rb');
+    $opened = is_resource($stream) ? fstat($stream) : false;
+    $size = is_array($opened) ? (int)($opened['size'] ?? 0) : 0;
+    if (!is_array($before) || !is_array($opened)
+        || (($before['mode'] & 0170000) !== 0100000)
+        || (($opened['mode'] & 0170000) !== 0100000)
+        || (int)($opened['nlink'] ?? 0) !== 1
+        || $before['dev'] !== $opened['dev'] || $before['ino'] !== $opened['ino']
+        || is_link($temporary) || $size < 256 || $size > 100 * 1024 * 1024) {
+        if (is_resource($stream)) fclose($stream);
+        avian_bundle_export_cleanup($requestDir);
+        avian_bundle_export_fail('illustration exporter produced an invalid archive', 503);
+    }
+    if (!@unlink($temporary) || !@rmdir($requestDir)) {
+        fclose($stream);
+        avian_bundle_export_cleanup($requestDir);
+        avian_bundle_export_fail('illustration archive could not be detached for download', 503);
+    }
+    header('Content-Type: application/zip');
+    header('Content-Disposition: attachment; filename="' . $slug . '.zip"');
+    header('Content-Length: ' . (string)$size);
+    header('Cache-Control: no-store');
+    header('Pragma: no-cache');
+    header('X-Content-Type-Options: nosniff');
+    header("Content-Security-Policy: default-src 'none'");
+    while (ob_get_level()) ob_end_clean();
+    $sent = 0;
+    while ($sent < $size && !feof($stream) && !connection_aborted()) {
+        $chunk = fread($stream, min(256 * 1024, $size - $sent));
+        if (!is_string($chunk) || $chunk === '') break;
+        echo $chunk;
+        $sent += strlen($chunk);
+        flush();
+    }
+    fclose($stream);
     avian_bundle_export_cleanup($requestDir);
     exit;
 }

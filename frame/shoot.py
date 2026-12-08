@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import base64
 import contextlib
+import hashlib
 import http.server
 import importlib.util
 import io
@@ -304,7 +305,20 @@ def _serve_frontend(directory):
     return httpd, httpd.server_address[1]
 
 
-def _make_cutout_handler(base=None, local_dir=None, resolver=None, errors=None, bundle_assets=None):
+def _parse_cutout_request(url):
+    params = urllib.parse.parse_qs(urllib.parse.urlparse(url).query, keep_blank_values=True)
+    sci = (params.get("sci") or [""])[0]
+    slug = re.sub(r"[^a-z0-9]+", "-", sci.lower()).strip("-")
+    number = (params.get("pose") or ["1"])[0]
+    if not re.fullmatch(r"[1-9]|[12][0-9]|3[0-2]", number):
+        return None
+    pose = "perched" if number == "1" else "flight" if number == "2" else f"variant-{number}"
+    if number != "1":
+        slug += "-" + number
+    return params, sci, slug, pose
+
+
+def _make_cutout_handler(base=None, local_dir=None, resolver=None, errors=None, bundle_assets=None, custom_overlay=None):
     """Resolve each cutout.php lookup to the bird's illustration. Serve a local
     file first when `local_dir` has it - that is how cutouts you generate and copy
     into the clone render before they reach GitHub - otherwise 302 to the raw
@@ -317,25 +331,30 @@ def _make_cutout_handler(base=None, local_dir=None, resolver=None, errors=None, 
 
     def handler(route):
         try:
-            params = urllib.parse.parse_qs(urllib.parse.urlparse(route.request.url).query, keep_blank_values=True)
-            slug = re.sub(r"[^a-z0-9]+", "-", (params.get("sci") or [""])[0].lower()).strip("-")
-            number = (params.get("pose") or ["1"])[0]
-            if not re.fullmatch(r"[1-9]|[12][0-9]|3[0-2]", number):
+            parsed = _parse_cutout_request(route.request.url)
+            if parsed is None:
                 return route.fulfill(status=400, content_type="text/plain", body="invalid illustration choice")
-            pose = "perched" if number == "1" else "flight" if number == "2" else f"variant-{number}"
-            if number != "1":
-                slug += "-" + number
+            params, sci, slug, pose = parsed
             if resolver is not None:
                 if expected_identity is not None:
                     if any(key in params and params[key] != [revision] for key, revision in expected_identity.items()):
                         raise RuntimeError("cutout does not match the active bundle selection")
-                resolved = resolver((params.get("sci") or [""])[0], pose)
+                resolved = resolver(sci, pose)
                 if resolved is not None:
                     return route.fulfill(path=str(resolved))
                 return route.fulfill(
                     status=404,
                     content_type="text/plain",
                     body="not in active bundle",
+                )
+            if custom_overlay is not None and custom_overlay.has_species(sci):
+                resolved = custom_overlay.resolve(sci, pose)
+                if resolved is not None:
+                    return route.fulfill(path=str(resolved))
+                return route.fulfill(
+                    status=404,
+                    content_type="text/plain",
+                    body="not in custom illustration",
                 )
             if local_dir:
                 local = os.path.join(local_dir, slug + ".png")
@@ -388,6 +407,151 @@ def _make_bundle_assets_handler(provider, errors=None):
     return handler
 
 
+def _make_table_handler(provider, kind, errors=None):
+    """Serve dims.json or masks.json from the same merged bundle_assets provider."""
+    def handler(route):
+        try:
+            payload = provider()[kind]
+            route.fulfill(
+                status=200,
+                content_type="application/json; charset=utf-8",
+                body=json.dumps(payload, sort_keys=True, separators=(",", ":")),
+            )
+        except Exception as error:
+            if errors is not None:
+                errors.append(str(error))
+            try:
+                route.fulfill(status=500, content_type="application/json", body='{"error":"bundle validation failed"}')
+            except Exception:
+                pass
+    return handler
+
+
+def _rewrite_upstream_cutout_url(url, upstream_state):
+    if "content" not in upstream_state:
+        return url
+    parts = urllib.parse.urlsplit(url)
+    query = urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+    keep_content = upstream_state.get("included") or upstream_state.get("has_selection")
+    rewritten = []
+    for key, value in query:
+        if key == "content":
+            if keep_content:
+                rewritten.append(("content", upstream_state["content"]))
+        else:
+            rewritten.append((key, value))
+    return urllib.parse.urlunsplit(parts._replace(query=urllib.parse.urlencode(rewritten)))
+
+
+def _make_overlay_bundle_assets_handler(custom_overlay, auth, upstream_state, errors=None):
+    """Fetch upstream station bundle-assets.php and layer local custom illustrations."""
+    def handler(route):
+        try:
+            kw = {"headers": {**route.request.headers, "authorization": auth}} if auth else {}
+            response = route.fetch(**kw)
+            if response.status == 404:
+                return route.fulfill(status=404, content_type="application/json", body='{"ok":false}')
+            if not response.ok:
+                return route.fulfill(response=response)
+            payload = response.json()
+            if not isinstance(payload, dict) or payload.get("ok") is not True:
+                raise RuntimeError("upstream bundle-assets response is invalid")
+            active = dict(payload["active"])
+            upstream_state["content"] = active["content_revision"]
+            upstream_state["has_selection"] = "selection_revision" in active
+            upstream_state["included"] = bool(active.get("included"))
+            merged_dims, merged_masks, species_count, pose_count = custom_overlay.merge_tables(
+                payload["dims"], payload["masks"]
+            )
+            merged_rev = hashlib.sha256(
+                (json.dumps({"base": active["content_revision"], "custom": custom_overlay.revision},
+                            sort_keys=True, separators=(",", ":")) + "\n").encode()
+            ).hexdigest()
+            active["species_count"] = species_count
+            active["pose_count"] = pose_count
+            active["content_revision"] = merged_rev
+            if not active.get("included"):
+                active["selection_revision"] = merged_rev
+            merged = {"ok": True, "active": active, "dims": merged_dims, "masks": merged_masks}
+            route.fulfill(
+                status=200,
+                content_type="application/json; charset=utf-8",
+                body=json.dumps(merged, sort_keys=True, separators=(",", ":")),
+            )
+        except Exception as error:
+            if errors is not None:
+                errors.append(str(error))
+            try:
+                route.fulfill(
+                    status=500,
+                    content_type="application/json; charset=utf-8",
+                    body='{"ok":false,"error":"custom overlay merge failed"}',
+                )
+            except Exception:
+                pass
+    return handler
+
+
+def _make_overlay_table_handler(custom_overlay, kind, auth, errors=None):
+    """Legacy fallback: merge local custom overlay into upstream dims.json or masks.json."""
+    def handler(route):
+        try:
+            kw = {"headers": {**route.request.headers, "authorization": auth}} if auth else {}
+            response = route.fetch(**kw)
+            if not response.ok:
+                return route.fulfill(response=response)
+            upstream = response.json()
+            custom_dims, custom_masks = custom_overlay.tables()
+            overridden = custom_overlay.drawable_slugs
+            merged = {
+                key: value for key, value in upstream.items()
+                if re.sub(r"-(?:[2-9]|[12][0-9]|3[0-2])$", "", key) not in overridden
+            }
+            merged.update(custom_dims if kind == "dims" else custom_masks)
+            route.fulfill(
+                status=200,
+                content_type="application/json; charset=utf-8",
+                body=json.dumps(merged, sort_keys=True, separators=(",", ":")),
+            )
+        except Exception as error:
+            if errors is not None:
+                errors.append(str(error))
+            try:
+                route.fulfill(status=500, content_type="application/json", body='{"error":"custom overlay merge failed"}')
+            except Exception:
+                pass
+    return handler
+
+
+def _make_overlay_cutout_handler(custom_overlay, auth, upstream_state, errors=None):
+    """Serve overridden species from custom_overlay; proxy all others to upstream station."""
+    def handler(route):
+        try:
+            parsed = _parse_cutout_request(route.request.url)
+            if parsed is None:
+                return route.fulfill(status=400, content_type="text/plain", body="invalid illustration choice")
+            _params, sci, _slug, pose = parsed
+            if custom_overlay.has_species(sci):
+                resolved = custom_overlay.resolve(sci, pose)
+                if resolved is not None:
+                    return route.fulfill(path=str(resolved))
+                return route.fulfill(status=404, content_type="text/plain", body="not in custom illustration")
+            rewritten = _rewrite_upstream_cutout_url(route.request.url, upstream_state)
+            kw = {"url": rewritten}
+            if auth:
+                kw["headers"] = {**route.request.headers, "authorization": auth}
+            upstream = route.fetch(**kw)
+            return route.fulfill(response=upstream)
+        except Exception as error:
+            if errors is not None:
+                errors.append(str(error))
+            try:
+                route.fulfill(status=500, content_type="text/plain", body="custom overlay validation failed")
+            except Exception:
+                pass
+    return handler
+
+
 def _make_js_handler(xbias, ybias, count_exp, pad, label_min_px, auth, misses):
     """Rewrite the collage tunables inside the page's apt.js at capture time."""
     def handler(route):
@@ -415,7 +579,7 @@ def shoot(url, out, *, title=None, subtitle=None, vw=600, vh=800, dsf=2,
           count_exp=0.4, cluster_pad=1, label_min_px=11, small_floor=0.04, window_hours=None,
           timeout_ms=45000, user=None, password=None, species=None, cutout_base=None,
           cutout_local=None, cutout_resolver=None, dims_path=None, masks_path=None,
-          bundle_assets=None, empty_text="listening for birds…", bird_names=False, capture=None):
+          bundle_assets=None, custom_overlay=None, empty_text="listening for birds…", bird_names=False, capture=None):
     size = _output_size(vw, vh, dsf)
     pad_side, pad_top, pad_bottom = int(vw * mat), int(vh * mat * 0.92), int(vh * mat)
     auth = "Basic " + base64.b64encode(f"{user}:{password or ''}".encode()).decode() if user else None
@@ -465,21 +629,49 @@ def shoot(url, out, *, title=None, subtitle=None, vw=600, vh=800, dsf=2,
                             resolver=cutout_resolver,
                             errors=bundle_errors,
                             bundle_assets=bundle_assets,
+                            custom_overlay=custom_overlay,
                         ),
                     )
-                if dims_path is not None:
+                elif custom_overlay is not None:
+                    upstream_state = {}
                     page.route(
-                        "**/dims.json*", lambda route: route.fulfill(path=str(dims_path))
+                        "**/avian/api/bundle-assets.php*",
+                        _make_overlay_bundle_assets_handler(custom_overlay, auth, upstream_state, bundle_errors),
                     )
-                if masks_path is not None:
                     page.route(
-                        "**/masks.json*", lambda route: route.fulfill(path=str(masks_path))
+                        "**/dims.json*",
+                        _make_overlay_table_handler(custom_overlay, "dims", auth, bundle_errors),
+                    )
+                    page.route(
+                        "**/masks.json*",
+                        _make_overlay_table_handler(custom_overlay, "masks", auth, bundle_errors),
+                    )
+                    page.route(
+                        "**/cutout.php*",
+                        _make_overlay_cutout_handler(custom_overlay, auth, upstream_state, bundle_errors),
                     )
                 if bundle_assets is not None:
                     page.route(
                         "**/avian/api/bundle-assets.php*",
                         _make_bundle_assets_handler(bundle_assets, bundle_errors),
                     )
+                    page.route(
+                        "**/dims.json*",
+                        _make_table_handler(bundle_assets, "dims", bundle_errors),
+                    )
+                    page.route(
+                        "**/masks.json*",
+                        _make_table_handler(bundle_assets, "masks", bundle_errors),
+                    )
+                else:
+                    if dims_path is not None:
+                        page.route(
+                            "**/dims.json*", lambda route: route.fulfill(path=str(dims_path))
+                        )
+                    if masks_path is not None:
+                        page.route(
+                            "**/masks.json*", lambda route: route.fulfill(path=str(masks_path))
+                        )
 
                 css = HIDE_CSS + _frame_css(headline_px, eyebrow_px, lowercase, pad_top, pad_side, pad_bottom, collage_vh)
                 page.add_init_script(
@@ -624,9 +816,34 @@ def shoot(url, out, *, title=None, subtitle=None, vw=600, vh=800, dsf=2,
         return out
 
 
+def _birdweather_overlay_assets_provider(frontend_dir, custom_overlay):
+    def provider():
+        with open(os.path.join(frontend_dir, "dims.json"), encoding="utf-8") as handle:
+            repo_dims = json.load(handle)
+        with open(os.path.join(frontend_dir, "masks.json"), encoding="utf-8") as handle:
+            repo_masks = json.load(handle)
+        merged_dims, merged_masks, species_count, pose_count = custom_overlay.merge_tables(repo_dims, repo_masks)
+        return {
+            "ok": True,
+            "active": {
+                "id": "official-western-us-woodblock",
+                "version": "1.0.0",
+                "revision": "included-woodblock-v1",
+                "included": True,
+                "name": "Japanese Woodblock",
+                "content_revision": custom_overlay.revision,
+                "species_count": species_count,
+                "pose_count": pose_count,
+            },
+            "dims": merged_dims,
+            "masks": merged_masks,
+        }
+    return provider
+
+
 def shoot_birdweather(out, species, *, title=None, subtitle=None, timeout_ms=45000,
                       cutout_resolver=None, dims_path=None, masks_path=None,
-                      bundle_assets=None, **look):
+                      bundle_assets=None, custom_overlay=None, **look):
     """Render `species` ([{sci,com,n}]) as the BirdWeather collage into `out`.
 
     The mic path screenshots a live site; this builds the same page from a
@@ -638,12 +855,15 @@ def shoot_birdweather(out, species, *, title=None, subtitle=None, timeout_ms=450
     if species is None:
         raise RuntimeError("shoot_birdweather needs a species list")
     here = os.path.dirname(os.path.abspath(__file__))
-    _httpd, port = _serve_frontend(os.path.join(here, "..", "avian", "frontend"))
+    frontend_dir = os.path.join(here, "..", "avian", "frontend")
+    _httpd, port = _serve_frontend(frontend_dir)
     cutout_local = (
         None
         if cutout_resolver is not None
         else os.path.join(here, "..", "avian", "assets", "illustrations")
     )
+    if custom_overlay is not None and bundle_assets is None and cutout_resolver is None:
+        bundle_assets = _birdweather_overlay_assets_provider(frontend_dir, custom_overlay)
     # BirdWeather's flat 7-day counts need a steeper exponent for the same hero
     # hierarchy; the slightly smaller titles match the mic frame's optical weight.
     # A birdless BirdWeather frame says "no recent detections", not "listening".
@@ -655,7 +875,7 @@ def shoot_birdweather(out, species, *, title=None, subtitle=None, timeout_ms=450
                  subtitle="Heard Today" if subtitle is None else subtitle,
                  species=species, cutout_base=RAW_ILLUSTRATIONS, cutout_local=cutout_local,
                  cutout_resolver=cutout_resolver, dims_path=dims_path, masks_path=masks_path,
-                 bundle_assets=bundle_assets,
+                 bundle_assets=bundle_assets, custom_overlay=custom_overlay,
                  timeout_ms=timeout_ms, **look)
 
 

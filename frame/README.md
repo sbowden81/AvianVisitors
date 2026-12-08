@@ -124,3 +124,28 @@ python3 generate_illustrations.py --station-id 12345 --gemini-key YOUR_GEMINI_KE
 ```
 
 It generates only the species you're missing. `--country` supports non-US postcodes, and `--sample` controls how many top species are checked.
+
+### Add single bird illustrations
+
+To add individual bird illustrations to the frame without rebuilding a full bundle or modifying the Git checkout, use `avian-bundle bird`. Custom illustrations are stored in a verified global overlay under `~/.birdframe/bundles/custom/` and work alongside any active bundle (as well as default BirdWeather and local mirror modes):
+
+```bash
+# Pull one bird generated on your paired birdnet.local station
+sudo avian-bundle bird pull "Cardinalis cardinalis"
+
+# Sync all missing illustrations for species ever detected on birdnet.local
+sudo avian-bundle bird sync
+
+# Import a single-species ZIP exported from a bird's Atlas postcard on birdnet
+sudo avian-bundle bird import ./cardinalis-cardinalis.zip
+
+# Add one bird directly from local PNG cutout(s) (perched, optional flight)
+sudo avian-bundle bird add "Cardinalis cardinalis" ./cardinalis-cardinalis.png ./cardinalis-cardinalis-2.png
+
+# Inspect or remove custom illustrations
+sudo avian-bundle bird list
+sudo avian-bundle bird remove "Cardinalis cardinalis"
+sudo avian-bundle bird remove --all
+```
+
+Every imported PNG is validated and content-addressed, silhouette masks are generated automatically on the frame, and the display refreshes immediately (add `--no-render` to skip the immediate refresh). Custom illustrations remain active across bundle switches; `avian-bundle use` prints a reminder when custom birds are present.

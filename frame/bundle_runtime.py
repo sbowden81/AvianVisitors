@@ -34,6 +34,7 @@ import urllib.parse
 import urllib.request
 import uuid
 import warnings
+import zipfile
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
@@ -82,6 +83,17 @@ SELECTION_MAX = 2 * 1024 * 1024
 DEFAULT_CONFIG = "~/.birdframe/config.toml"
 DEFAULT_BUNDLE_ROOT = "~/.birdframe/bundles"
 LICENSES = frozenset({"CC0-1.0", "CC-BY-4.0", "CC-BY-SA-4.0", "CC-BY-NC-SA-4.0", "LicenseRef-NoC-US"})
+CUSTOM_OVERLAY_FORMAT = "avian-birdframe-custom-illustrations"
+CUSTOM_OVERLAY_MAX_SPECIES = 200
+CUSTOM_ZIP_MAX = 100 * 1024 * 1024
+CUSTOM_ZIP_MEMBERS_MAX = 200
+CUSTOM_ZIP_SPECIES_MAX = 50
+CUSTOM_SOURCES = frozenset({"png", "zip", "station"})
+STATION_ASSETS_MAX = 32 * 1024 * 1024
+STATION_LIFELIST_MAX = 8 * 1024 * 1024
+POSE_SUFFIX_RE = re.compile(r"-(?:[2-9]|[12][0-9]|3[0-2])$")
+LEGACY_INCLUDED_CONTENT_REVISION = "0" * 64
+_PNG_VALIDATOR: Any = None
 
 
 class BundleError(RuntimeError):
@@ -2192,12 +2204,928 @@ def rollback(
         return {"ok": True, "bundle": after["active"]}
 
 
+def _utc_now() -> str:
+    return dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _base_slug(slug: str) -> str:
+    return POSE_SUFFIX_RE.sub("", slug)
+
+
+def _effective_revision(base_revision: str, overlay_revision: str) -> str:
+    return _sha(_canonical({"base": base_revision, "custom": overlay_revision}))
+
+
+def _check_scientific_name(value: Any) -> str:
+    name = _checked_name(value, "scientific name", 163)
+    if SCI_RE.fullmatch(name) is None:
+        raise BundleError("scientific name is invalid", "invalid_species")
+    return name
+
+
+def _validate_png_bytes(raw: bytes, label: str) -> None:
+    global _PNG_VALIDATOR
+    if _PNG_VALIDATOR is None:
+        helper_path = Path(__file__).resolve().parents[1] / "avian" / "scripts" / "png_validation.py"
+        if helper_path.is_file():
+            _PNG_VALIDATOR = _load_checkout_module("avian_frame_png_validation", helper_path)
+        else:
+            _PNG_VALIDATOR = False
+    if not _PNG_VALIDATOR:
+        return
+
+    def _check_dims(width: int, height: int) -> None:
+        if width < 1 or height < 1 or width > IMAGE_DIM_MAX or height > IMAGE_DIM_MAX or width * height > IMAGE_PIXELS_MAX:
+            raise RuntimeError("PNG dimensions exceed limits")
+
+    try:
+        _PNG_VALIDATOR.validate_png(raw, _check_dims)
+    except Exception as error:
+        raise BundleError(f"{label} is not a valid PNG", "invalid_png") from error
+
+
+def _safe_input_file(path: str | os.PathLike[str], maximum: int, label: str) -> bytes:
+    target = Path(path).expanduser()
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        before = target.lstat()
+        descriptor = os.open(target, flags)
+    except OSError as error:
+        raise BundleError(f"{label} could not be opened", "missing_file") from error
+    try:
+        info = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or stat.S_ISLNK(before.st_mode)
+            or info.st_nlink != 1
+            or info.st_dev != before.st_dev
+            or info.st_ino != before.st_ino
+            or not 0 < info.st_size <= maximum
+        ):
+            raise BundleError(f"{label} is unsafe or exceeds its size limit", "unsafe_file")
+        chunks: list[bytes] = []
+        total = 0
+        while total < info.st_size:
+            chunk = os.read(descriptor, min(1024 * 1024, info.st_size - total))
+            if not chunk:
+                raise BundleError(f"{label} changed while reading", "changed_file")
+            chunks.append(chunk)
+            total += len(chunk)
+        if os.read(descriptor, 1):
+            raise BundleError(f"{label} changed while reading", "changed_file")
+        return b"".join(chunks)
+    finally:
+        os.close(descriptor)
+
+
+def _custom_dir(root: Path) -> Path:
+    return root / "custom"
+
+
+def _validate_custom_poses(poses: Any) -> dict[str, dict[str, Any]]:
+    if not isinstance(poses, dict) or not 1 <= len(poses) <= 32:
+        raise BundleError("custom illustration poses are invalid", "invalid_custom_overlay")
+    has_legacy = any(key in {"perched", "flight"} for key in poses)
+    has_variant = any(key in VARIANT_POSES for key in poses)
+    if has_legacy and has_variant:
+        raise BundleError("custom illustration poses cannot mix legacy and variant poses", "invalid_custom_overlay")
+    normalized: dict[str, dict[str, Any]] = {}
+    for pose_id, item in poses.items():
+        if not isinstance(pose_id, str) or pose_id not in ALL_POSES or not isinstance(item, dict):
+            raise BundleError("custom illustration pose is invalid", "invalid_custom_overlay")
+        _exact_keys(item, {"sha256", "bytes"}, set(), "custom illustration pose", "invalid_custom_overlay")
+        digest = _checked_hash(item["sha256"], "custom illustration SHA-256")
+        size = item["bytes"]
+        if isinstance(size, bool) or not isinstance(size, int) or not 67 <= size <= IMAGE_MAX:
+            raise BundleError("custom illustration size is invalid", "invalid_custom_overlay")
+        normalized[pose_id] = {"sha256": digest, "bytes": size}
+    return normalized
+
+
+def _validate_custom_species_entry(slug: str, entry: Any) -> dict[str, Any]:
+    if not isinstance(entry, dict):
+        raise BundleError("custom illustration entry is invalid", "invalid_custom_overlay")
+    _exact_keys(
+        entry,
+        {"scientific_name", "common_name", "poses", "source", "added_at"},
+        set(),
+        "custom illustration entry",
+        "invalid_custom_overlay",
+    )
+    scientific = _check_scientific_name(entry["scientific_name"])
+    if _slug(scientific) != slug:
+        raise BundleError("custom illustration slug does not match scientific name", "invalid_custom_overlay")
+    common_name = _checked_optional_public_text(entry["common_name"], "common name", 100)
+    source = entry["source"]
+    if not isinstance(source, str) or source not in CUSTOM_SOURCES:
+        raise BundleError("custom illustration source is invalid", "invalid_custom_overlay")
+    added_at = _checked_name(entry["added_at"], "added timestamp", 32)
+    return {
+        "scientific_name": scientific,
+        "common_name": common_name,
+        "poses": _validate_custom_poses(entry["poses"]),
+        "source": source,
+        "added_at": added_at,
+    }
+
+
+def _validate_custom_index(raw: bytes) -> dict[str, Any]:
+    value = _json(raw, "custom illustration index")
+    _exact_keys(value, {"format", "format_version", "species"}, set(), "custom illustration index", "invalid_custom_overlay")
+    if value["format"] != CUSTOM_OVERLAY_FORMAT or value["format_version"] != 1:
+        raise BundleError("custom illustration index format is unsupported", "invalid_custom_overlay")
+    species = value["species"]
+    if not isinstance(species, dict) or not 1 <= len(species) <= CUSTOM_OVERLAY_MAX_SPECIES:
+        raise BundleError("custom illustration species table is invalid", "invalid_custom_overlay")
+    normalized_species: dict[str, dict[str, Any]] = {}
+    for slug, entry in species.items():
+        if not isinstance(slug, str) or not slug:
+            raise BundleError("custom illustration slug is invalid", "invalid_custom_overlay")
+        normalized_species[slug] = _validate_custom_species_entry(slug, entry)
+    return {
+        "format": CUSTOM_OVERLAY_FORMAT,
+        "format_version": 1,
+        "species": normalized_species,
+    }
+
+
+def _verify_custom_objects(root: Path, index: dict[str, Any], *, verify_hashes: bool) -> set[str]:
+    expected_slugs: set[str] = set()
+    for species_slug, entry in index["species"].items():
+        for pose_id, item in entry["poses"].items():
+            object_path = _object_path(root, item["sha256"])
+            _safe_dir(object_path.parent)
+            if verify_hashes:
+                raw = _safe_file(object_path, IMAGE_MAX)
+                valid = len(raw) == item["bytes"] and _sha(raw) == item["sha256"]
+            else:
+                valid = _safe_size(object_path, IMAGE_MAX) == item["bytes"]
+            if not valid:
+                raise BundleError("custom illustration checksum is incorrect", "invalid_custom_overlay")
+            expected_slugs.add(species_slug + _pose_suffix(pose_id))
+    return expected_slugs
+
+
+def _validate_custom_overlay_contents(
+    root: Path, directory: Path, *, verify_hashes: bool
+) -> tuple[dict[str, Any], str]:
+    _safe_dir(directory)
+    names = {item.name for item in directory.iterdir()}
+    if names != {"index.json", "dims.json", "masks.json"}:
+        raise BundleError("custom illustration directory contains unsupported files", "invalid_custom_overlay")
+    index_raw = _safe_file(directory / "index.json", MANIFEST_MAX)
+    index = _validate_custom_index(index_raw)
+    if _canonical(index) != index_raw:
+        raise BundleError("custom illustration index is not canonical", "invalid_custom_overlay")
+    expected_slugs = _verify_custom_objects(root, index, verify_hashes=verify_hashes)
+    dimensions = _json(_safe_file(directory / "dims.json", TABLE_MAX), "custom dimensions")
+    masks = _json(_safe_file(directory / "masks.json", TABLE_MAX), "custom masks")
+    if set(dimensions) != expected_slugs or set(masks) != expected_slugs:
+        raise BundleError("custom illustration geometry is incomplete", "invalid_custom_overlay")
+    for slug in expected_slugs:
+        _checked_geometry(dimensions[slug], masks[slug])
+    return index, _sha(index_raw)
+
+
+def _resolve_pose_item(choices: dict[str, Any], pose: str) -> dict[str, Any] | None:
+    item = choices.get(pose)
+    if item is None:
+        if pose == "flight":
+            item = choices.get("variant-2")
+        elif pose == "perched":
+            item = choices.get("variant-1")
+        elif pose == "variant-1":
+            item = choices.get("perched")
+        elif pose == "variant-2":
+            item = choices.get("flight")
+    return item if isinstance(item, dict) else None
+
+
+class CustomOverlay:
+    def __init__(self, root: Path, directory: Path, index: dict[str, Any], revision: str) -> None:
+        self.root = root
+        self.directory = directory
+        self.index = index
+        self.revision = revision
+
+    @property
+    def drawable_slugs(self) -> frozenset[str]:
+        return frozenset(self.index["species"])
+
+    @property
+    def species_count(self) -> int:
+        return len(self.index["species"])
+
+    @property
+    def pose_count(self) -> int:
+        return sum(len(entry["poses"]) for entry in self.index["species"].values())
+
+    def tables(self) -> tuple[dict[str, list[int]], dict[str, dict[str, Any]]]:
+        _validate_custom_overlay_contents(self.root, self.directory, verify_hashes=False)
+        dimensions = _json(_safe_file(self.directory / "dims.json", TABLE_MAX), "custom dimensions")
+        masks = _json(_safe_file(self.directory / "masks.json", TABLE_MAX), "custom masks")
+        return dimensions, masks
+
+    def has_species(self, scientific_name: str) -> bool:
+        return isinstance(scientific_name, str) and _slug(scientific_name) in self.index["species"]
+
+    def resolve(self, scientific_name: str, pose: str) -> Path | None:
+        if not isinstance(scientific_name, str) or pose not in ALL_POSES:
+            return None
+        entry = self.index["species"].get(_slug(scientific_name))
+        if not isinstance(entry, dict):
+            return None
+        item = _resolve_pose_item(entry["poses"], pose)
+        if item is None:
+            return None
+        digest = _checked_hash(item.get("sha256"))
+        size = item.get("bytes")
+        path = _object_path(self.root, digest)
+        _safe_dir(path.parent)
+        raw = _safe_file(path, IMAGE_MAX)
+        if len(raw) != size or _sha(raw) != digest:
+            raise BundleError("custom illustration checksum is incorrect", "invalid_custom_overlay")
+        return path
+
+    def merge_tables(
+        self,
+        base_dims: dict[str, list[int]],
+        base_masks: dict[str, dict[str, Any]],
+    ) -> tuple[dict[str, list[int]], dict[str, dict[str, Any]], int, int]:
+        custom_dims, custom_masks = self.tables()
+        overridden = self.drawable_slugs
+        merged_dims = {
+            key: value for key, value in base_dims.items()
+            if _base_slug(key) not in overridden
+        }
+        merged_masks = {
+            key: value for key, value in base_masks.items()
+            if _base_slug(key) not in overridden
+        }
+        merged_dims.update(custom_dims)
+        merged_masks.update(custom_masks)
+        species = {_base_slug(key) for key in merged_dims}
+        return merged_dims, merged_masks, len(species), len(merged_dims)
+
+    def entries(self) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        for slug in sorted(self.index["species"]):
+            entry = self.index["species"][slug]
+            rows.append({
+                "slug": slug,
+                "scientific_name": entry["scientific_name"],
+                "common_name": entry["common_name"],
+                "poses": sorted(entry["poses"]),
+                "source": entry["source"],
+                "added_at": entry["added_at"],
+            })
+        return rows
+
+
+def custom_overlay(root: str | os.PathLike[str] | None = None) -> CustomOverlay | None:
+    storage = _root(root)
+    if not storage.exists() and not storage.is_symlink():
+        return None
+    _safe_dir(storage)
+    directory = _custom_dir(storage)
+    if not directory.exists() and not directory.is_symlink():
+        return None
+    index, revision = _validate_custom_overlay_contents(storage, directory, verify_hashes=False)
+    return CustomOverlay(storage, directory, index, revision)
+
+
+def _store_verified_object(root: Path, raw: bytes, label: str) -> tuple[str, int, list[int], dict[str, Any]]:
+    if not 67 <= len(raw) <= IMAGE_MAX:
+        raise BundleError(f"{label} size is unsupported", "invalid_png")
+    _validate_png_bytes(raw, label)
+    dimensions, mask = _geometry(raw, label)
+    digest = _sha(raw)
+    size = len(raw)
+    target = _object_path(root, digest)
+    if target.parent.exists() or target.parent.is_symlink():
+        _safe_dir(target.parent)
+    stored_valid = False
+    if target.exists() or target.is_symlink():
+        if target.is_symlink() or not target.is_file():
+            raise BundleError("cached illustration path is unsafe", "unsafe_file")
+        try:
+            existing = _safe_file(target, IMAGE_MAX)
+            stored_valid = len(existing) == size and _sha(existing) == digest
+        except BundleError:
+            stored_valid = False
+    if not stored_valid:
+        if shutil.disk_usage(root).free < size + FREE_SPACE_RESERVE:
+            raise BundleError("there is not enough space for this illustration", "storage_full")
+        _safe_dir(target.parent, create=True)
+        _atomic(target, raw, 0o444)
+    return digest, size, dimensions, mask
+
+
+def _load_existing_custom(
+    storage: Path,
+) -> tuple[dict[str, dict[str, Any]], dict[str, list[int]], dict[str, dict[str, Any]], str | None]:
+    directory = _custom_dir(storage)
+    if not directory.exists() and not directory.is_symlink():
+        return {}, {}, {}, None
+    index, revision = _validate_custom_overlay_contents(storage, directory, verify_hashes=True)
+    dims = _json(_safe_file(directory / "dims.json", TABLE_MAX), "custom dimensions")
+    masks = _json(_safe_file(directory / "masks.json", TABLE_MAX), "custom masks")
+    return dict(index["species"]), dict(dims), dict(masks), revision
+
+
+def _remove_custom_dir(
+    storage: Path,
+    custom_dir: Path,
+    render: Callable[[], None] | None,
+) -> tuple[str | None, bool]:
+    if not custom_dir.exists():
+        return None, False
+    backup = storage / "staging" / ("custom-remove." + uuid.uuid4().hex)
+    os.rename(custom_dir, backup)
+    _fsync_dir(storage)
+    cleanup = True
+    try:
+        if render is not None:
+            render()
+    except Exception as error:
+        try:
+            os.rename(backup, custom_dir)
+            _fsync_dir(storage)
+            if render is not None:
+                with contextlib.suppress(Exception):
+                    render()
+        except Exception:
+            cleanup = False
+        raise BundleError("frame render failed; custom illustrations were restored", "render_failed") from error
+    finally:
+        if cleanup and backup.exists() and not backup.is_symlink():
+            shutil.rmtree(backup)
+    return None, True
+
+
+def _publish_custom_dir(
+    storage: Path,
+    custom_dir: Path,
+    had_custom: bool,
+    index_raw: bytes,
+    dimensions_raw: bytes,
+    masks_raw: bytes,
+    render: Callable[[], None] | None,
+) -> None:
+    staging = storage / "staging" / ("custom." + uuid.uuid4().hex)
+    staging.mkdir(mode=0o700)
+    cleanup_staging = True
+    try:
+        _atomic(staging / "index.json", index_raw, 0o600)
+        _atomic(staging / "dims.json", dimensions_raw, 0o600)
+        _atomic(staging / "masks.json", masks_raw, 0o600)
+        _validate_custom_overlay_contents(storage, staging, verify_hashes=True)
+        if had_custom:
+            _exchange_directories(staging, custom_dir)
+        else:
+            os.rename(staging, custom_dir)
+        _fsync_dir(storage)
+        try:
+            if render is not None:
+                render()
+        except Exception as error:
+            try:
+                if had_custom:
+                    _exchange_directories(staging, custom_dir)
+                else:
+                    os.rename(custom_dir, staging)
+                _fsync_dir(storage)
+                if render is not None:
+                    with contextlib.suppress(Exception):
+                        render()
+            except Exception:
+                cleanup_staging = False
+            raise BundleError("frame render failed; custom illustrations were restored", "render_failed") from error
+    finally:
+        if cleanup_staging and staging.exists() and not staging.is_symlink():
+            shutil.rmtree(staging)
+
+
+def _commit_custom_species(
+    storage: Path,
+    species_map: dict[str, dict[str, Any]],
+    dims: dict[str, list[int]],
+    masks: dict[str, dict[str, Any]],
+    previous_revision: str | None,
+    *,
+    render: Callable[[], None] | None,
+) -> tuple[str | None, bool]:
+    custom_dir = _custom_dir(storage)
+    if not species_map:
+        return _remove_custom_dir(storage, custom_dir, render)
+    if len(species_map) > CUSTOM_OVERLAY_MAX_SPECIES:
+        raise BundleError(
+            f"custom illustrations are limited to {CUSTOM_OVERLAY_MAX_SPECIES} species",
+            "custom_overlay_full",
+        )
+    index_obj = {"format": CUSTOM_OVERLAY_FORMAT, "format_version": 1, "species": species_map}
+    index_raw = _canonical(index_obj)
+    new_revision = _sha(index_raw)
+    if previous_revision == new_revision:
+        return new_revision, False
+    dimensions_raw = _canonical(dims)
+    masks_raw = _canonical(masks)
+    if len(index_raw) > MANIFEST_MAX or len(dimensions_raw) > TABLE_MAX or len(masks_raw) > TABLE_MAX:
+        raise BundleError("custom illustration tables are too large", "bundle_too_large")
+    _publish_custom_dir(storage, custom_dir, custom_dir.exists(), index_raw, dimensions_raw, masks_raw, render)
+    return new_revision, True
+
+
+def _prepare_species_entry(
+    storage: Path, item: dict[str, Any]
+) -> tuple[str, str, str, dict[str, dict[str, Any]], dict[str, list[int]], dict[str, dict[str, Any]]]:
+    scientific = _check_scientific_name(item["scientific_name"])
+    slug = _slug(scientific)
+    common_name = _checked_optional_public_text(item.get("common_name", ""), "common name", 100)
+    raw_poses: dict[str, bytes] = item["poses"]
+    if not raw_poses:
+        raise BundleError(f"no poses provided for {scientific}", "invalid_species")
+    new_poses: dict[str, dict[str, Any]] = {}
+    new_dims: dict[str, list[int]] = {}
+    new_masks: dict[str, dict[str, Any]] = {}
+    for pose_id, raw_png in raw_poses.items():
+        if pose_id not in ALL_POSES:
+            raise BundleError("invalid illustration pose", "invalid_species")
+        pose_slug = slug + _pose_suffix(pose_id)
+        digest, size, dim, mask = _store_verified_object(storage, raw_png, pose_slug)
+        new_poses[pose_id] = {"sha256": digest, "bytes": size}
+        new_dims[pose_slug] = dim
+        new_masks[pose_slug] = mask
+    _validate_custom_poses(new_poses)
+    return slug, scientific, common_name, new_poses, new_dims, new_masks
+
+
+def _apply_species_updates(
+    storage: Path,
+    updates: list[dict[str, Any]],
+    *,
+    render: Callable[[], None] | None,
+) -> dict[str, Any]:
+    species_map, dims, masks, previous_revision = _load_existing_custom(storage)
+    now = _utc_now()
+    updated_names: list[str] = []
+    for item in updates:
+        slug, scientific, common_name, new_poses, new_dims, new_masks = _prepare_species_entry(storage, item)
+        existing = species_map.get(slug)
+        if existing is not None and existing["poses"] == new_poses and existing["common_name"] == common_name:
+            continue
+        for key in list(dims):
+            if _base_slug(key) == slug:
+                dims.pop(key, None)
+                masks.pop(key, None)
+        dims.update(new_dims)
+        masks.update(new_masks)
+        species_map[slug] = {
+            "scientific_name": scientific,
+            "common_name": common_name,
+            "poses": new_poses,
+            "source": item["source"],
+            "added_at": now,
+        }
+        updated_names.append(scientific)
+    revision, changed = _commit_custom_species(
+        storage, species_map, dims, masks, previous_revision, render=render
+    )
+    return {
+        "ok": True,
+        "changed": changed,
+        "updated": updated_names,
+        "revision": revision,
+        "species_count": len(species_map),
+    }
+
+
+def add_bird(
+    scientific_name: str,
+    pose_paths: dict[str, str | os.PathLike[str]],
+    *,
+    common_name: str = "",
+    root: str | os.PathLike[str] | None = None,
+    render: Callable[[], None] | None = None,
+) -> dict[str, Any]:
+    scientific = _check_scientific_name(scientific_name)
+    if not isinstance(pose_paths, dict) or not 1 <= len(pose_paths) <= 32:
+        raise BundleError("provide between 1 and 32 PNG poses", "invalid_arguments")
+    raw_poses: dict[str, bytes] = {}
+    for pose_id, file_path in pose_paths.items():
+        if pose_id not in ALL_POSES:
+            raise BundleError(f"unsupported pose: {pose_id}", "invalid_arguments")
+        raw_poses[pose_id] = _safe_input_file(file_path, IMAGE_MAX, f"{pose_id} PNG")
+    storage = _root(root)
+    with operation_lock(storage):
+        return _apply_species_updates(
+            storage,
+            [{"scientific_name": scientific, "common_name": common_name, "poses": raw_poses, "source": "png"}],
+            render=render,
+        )
+
+
+def _checked_zip_member(info: zipfile.ZipInfo) -> str:
+    name = info.filename
+    if (
+        not name
+        or name.startswith("/")
+        or "\\" in name
+        or "\x00" in name
+        or any(part in {"", ".", ".."} for part in name.split("/"))
+    ):
+        raise BundleError("illustration archive contains an unsafe path", "invalid_archive")
+    if info.flag_bits & 0x1:
+        raise BundleError("encrypted illustration archives are not supported", "invalid_archive")
+    mode = (info.external_attr >> 16) & 0xFFFF
+    if mode and stat.S_ISLNK(mode):
+        raise BundleError("illustration archive must not contain symlinks", "invalid_archive")
+    return name
+
+
+def _index_zip_members(archive: zipfile.ZipFile) -> dict[str, zipfile.ZipInfo]:
+    infos = archive.infolist()
+    if not infos or len(infos) > CUSTOM_ZIP_MEMBERS_MAX:
+        raise BundleError("illustration archive contains too many entries", "invalid_archive")
+    total_uncompressed = 0
+    by_name: dict[str, zipfile.ZipInfo] = {}
+    for info in infos:
+        if info.is_dir():
+            continue
+        member = _checked_zip_member(info)
+        if member in by_name:
+            raise BundleError("illustration archive repeats a member path", "invalid_archive")
+        total_uncompressed += info.file_size
+        if total_uncompressed > CUSTOM_ZIP_MAX:
+            raise BundleError("illustration archive exceeds its expanded size limit", "invalid_archive")
+        by_name[member] = info
+    return by_name
+
+
+def _read_zip_updates(raw: bytes) -> list[dict[str, Any]]:
+    try:
+        archive = zipfile.ZipFile(io.BytesIO(raw))
+    except (OSError, zipfile.BadZipFile) as error:
+        raise BundleError("illustration archive is not a valid ZIP", "invalid_archive") from error
+    with archive:
+        by_name = _index_zip_members(archive)
+        manifest_info = by_name.get("manifest.json")
+        if manifest_info is None or not 2 <= manifest_info.file_size <= MANIFEST_MAX:
+            raise BundleError("illustration archive is missing a valid manifest.json", "invalid_archive")
+        manifest_raw = archive.read(manifest_info)
+        manifest_meta = _json(manifest_raw, "archive manifest")
+        manifest = _validate_manifest(
+            manifest_raw,
+            {"id": manifest_meta.get("id"), "version": manifest_meta.get("version")},
+        )
+        if len(manifest["species"]) > CUSTOM_ZIP_SPECIES_MAX:
+            raise BundleError(
+                f"archive has more than {CUSTOM_ZIP_SPECIES_MAX} species; use 'avian-bundle use' for full bundles",
+                "archive_too_many_species",
+            )
+        updates: list[dict[str, Any]] = []
+        for bird in manifest["species"]:
+            poses: dict[str, bytes] = {}
+            for pose in bird["poses"]:
+                member_info = by_name.get(pose["file"])
+                if member_info is None or member_info.file_size != pose["bytes"]:
+                    raise BundleError("archive illustration is missing or size mismatched", "invalid_archive")
+                data = archive.read(member_info)
+                if len(data) != pose["bytes"] or _sha(data) != pose["sha256"]:
+                    raise BundleError("archive illustration checksum is incorrect", "object_hash")
+                poses[pose["id"]] = data
+            updates.append({
+                "scientific_name": bird["scientific_name"],
+                "common_name": bird["common_name"],
+                "poses": poses,
+                "source": "zip",
+            })
+        return updates
+
+
+def import_bird_zip(
+    zip_path: str | os.PathLike[str],
+    *,
+    root: str | os.PathLike[str] | None = None,
+    render: Callable[[], None] | None = None,
+) -> dict[str, Any]:
+    raw = _safe_input_file(zip_path, CUSTOM_ZIP_MAX, "illustration archive")
+    updates = _read_zip_updates(raw)
+    storage = _root(root)
+    with operation_lock(storage):
+        return _apply_species_updates(storage, updates, render=render)
+
+
+def _station_base_url(config: dict[str, Any], station_url: str | None = None) -> str:
+    base = config.get("base_url", "http://birdnet.local") if station_url is None else station_url
+    if not isinstance(base, str) or any(ch in base for ch in "\\\r\n\x00"):
+        raise BundleError("the station URL is invalid", "invalid_configuration")
+    try:
+        parsed = urllib.parse.urlsplit(base)
+        parsed.port
+    except ValueError as error:
+        raise BundleError("the station URL is invalid", "invalid_configuration") from error
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise BundleError("the station URL is invalid", "invalid_configuration")
+    return base.rstrip("/")
+
+
+def _station_get(
+    base_url: str,
+    path_and_query: str,
+    config: dict[str, Any],
+    *,
+    accept: str,
+    maximum: int,
+    label: str,
+) -> bytes:
+    request = urllib.request.Request(
+        base_url + path_and_query,
+        headers={"Accept": accept, "User-Agent": "AvianVisitors-frame/1.0"},
+    )
+    if config.get("basic_user"):
+        credentials = f"{config['basic_user']}:{config.get('basic_pass') or ''}".encode()
+        request.add_header("Authorization", "Basic " + base64.b64encode(credentials).decode())
+    try:
+        opener = urllib.request.build_opener(_NoRedirect())
+        with opener.open(request, timeout=30) as response:
+            if response.status != 200:
+                raise BundleError(f"station returned HTTP {response.status} for {label}", "station_unavailable")
+            raw = response.read(maximum + 1)
+    except BundleError:
+        raise
+    except Exception as error:
+        raise BundleError(f"could not fetch {label} from station", "station_unavailable") from error
+    if not raw or len(raw) > maximum:
+        raise BundleError(f"station {label} response is empty or too large", "station_unavailable")
+    return raw
+
+
+def _station_bundle_inventory(base_url: str, config: dict[str, Any]) -> tuple[dict[str, Any], dict[str, list[int]]]:
+    raw = _station_get(
+        base_url,
+        "/avian/api/bundle-assets.php",
+        config,
+        accept="application/json",
+        maximum=STATION_ASSETS_MAX,
+        label="bundle inventory",
+    )
+    payload = _json(raw, "station bundle inventory")
+    active = payload.get("active")
+    dims = payload.get("dims")
+    if payload.get("ok") is not True or not isinstance(active, dict) or not isinstance(dims, dict):
+        raise BundleError("station bundle inventory is invalid", "station_unavailable")
+    revision = active.get("revision")
+    content_rev = active.get("content_revision")
+    if not isinstance(revision, str) or not revision or not isinstance(content_rev, str) or not content_rev:
+        raise BundleError("station bundle identity is invalid", "station_unavailable")
+    inventory: dict[str, list[int]] = {}
+    for key in dims:
+        if not isinstance(key, str):
+            continue
+        match = POSE_SUFFIX_RE.search(key)
+        if match:
+            slug = key[:match.start()]
+            pose_num = int(match.group(0)[1:])
+        else:
+            slug = key
+            pose_num = 1
+        inventory.setdefault(slug, []).append(pose_num)
+    for poses in inventory.values():
+        poses.sort()
+    return active, inventory
+
+
+def _station_lifelist(base_url: str, config: dict[str, Any]) -> dict[str, tuple[str, str]]:
+    raw = _station_get(
+        base_url,
+        "/avian/api/birdnet-api.php?action=lifelist",
+        config,
+        accept="application/json",
+        maximum=STATION_LIFELIST_MAX,
+        label="lifelist",
+    )
+    payload = _json(raw, "station lifelist")
+    rows = payload.get("species")
+    if not isinstance(rows, list):
+        raise BundleError("station lifelist response is invalid", "station_unavailable")
+    detected: dict[str, tuple[str, str]] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        sci = row.get("sci")
+        if not isinstance(sci, str) or SCI_RE.fullmatch(sci.strip()) is None:
+            continue
+        clean_sci = sci.strip()
+        raw_com = row.get("com")
+        try:
+            clean_com = _checked_optional_public_text(raw_com, "common name", 100) if isinstance(raw_com, str) else ""
+        except BundleError:
+            clean_com = ""
+        detected[_slug(clean_sci)] = (clean_sci, clean_com)
+    return detected
+
+
+def _download_station_species(
+    base_url: str,
+    config: dict[str, Any],
+    active: dict[str, Any],
+    scientific: str,
+    common_name: str,
+    pose_numbers: list[int],
+) -> dict[str, Any]:
+    use_variants = any(number > 2 for number in pose_numbers)
+    legacy_included = active.get("included") is True and active.get("content_revision") == LEGACY_INCLUDED_CONTENT_REVISION
+    poses: dict[str, bytes] = {}
+    for number in pose_numbers:
+        query_items = [("sci", scientific)]
+        if number > 1:
+            query_items.append(("pose", str(number)))
+        if not legacy_included:
+            query_items.append(("bundle", str(active["revision"])))
+            if active.get("included") is True or active.get("selection_revision"):
+                query_items.append(("content", str(active["content_revision"])))
+        query = urllib.parse.urlencode(query_items)
+        raw = _station_get(
+            base_url,
+            "/avian/api/cutout.php?" + query,
+            config,
+            accept="image/png",
+            maximum=IMAGE_MAX,
+            label=f"{scientific} pose {number}",
+        )
+        pose_id = f"variant-{number}" if use_variants else ("perched" if number == 1 else "flight")
+        poses[pose_id] = raw
+    return {
+        "scientific_name": scientific,
+        "common_name": common_name,
+        "poses": poses,
+        "source": "station",
+    }
+
+
+def _repo_drawable_slugs() -> frozenset[str]:
+    dims_path = Path(__file__).resolve().parents[1] / "avian" / "frontend" / "dims.json"
+    if not dims_path.is_file():
+        return frozenset()
+    data = _json(_safe_input_file(dims_path, TABLE_MAX, "repo dims.json"), "repo dims.json")
+    return frozenset(_base_slug(key) for key in data)
+
+
+def pull_birds_from_station(
+    scientific_names: list[str],
+    *,
+    station_url: str | None = None,
+    config: dict[str, Any] | None = None,
+    root: str | os.PathLike[str] | None = None,
+    render: Callable[[], None] | None = None,
+) -> dict[str, Any]:
+    if not scientific_names or len(scientific_names) > CUSTOM_ZIP_SPECIES_MAX:
+        raise BundleError(f"specify between 1 and {CUSTOM_ZIP_SPECIES_MAX} species to pull", "invalid_arguments")
+    normalized = [_check_scientific_name(name) for name in scientific_names]
+    cfg = _load_frame_config() if config is None else config
+    base_url = _station_base_url(cfg, station_url)
+    active, inventory = _station_bundle_inventory(base_url, cfg)
+    lifelist: dict[str, tuple[str, str]] = {}
+    try:
+        lifelist = _station_lifelist(base_url, cfg)
+    except BundleError:
+        pass
+    updates: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for sci in normalized:
+        slug = _slug(sci)
+        if slug in seen:
+            continue
+        seen.add(slug)
+        pose_numbers = inventory.get(slug)
+        if not pose_numbers:
+            raise BundleError(f"{sci} has no illustration on {base_url}", "species_not_found")
+        common_name = lifelist[slug][1] if slug in lifelist else ""
+        updates.append(_download_station_species(base_url, cfg, active, sci, common_name, pose_numbers))
+    storage = _root(root)
+    with operation_lock(storage):
+        return _apply_species_updates(storage, updates, render=render)
+
+
+def sync_birds_from_station(
+    *,
+    station_url: str | None = None,
+    config: dict[str, Any] | None = None,
+    root: str | os.PathLike[str] | None = None,
+    render: Callable[[], None] | None = None,
+) -> dict[str, Any]:
+    cfg = _load_frame_config() if config is None else config
+    base_url = _station_base_url(cfg, station_url)
+    active, inventory = _station_bundle_inventory(base_url, cfg)
+    detected = _station_lifelist(base_url, cfg)
+    storage = _root(root)
+    with operation_lock(storage):
+        current_bundle = active_bundle(storage)
+        if current_bundle is not None:
+            existing = current_bundle.drawable_slugs
+        else:
+            overlay = custom_overlay(storage)
+            existing = _repo_drawable_slugs() | (overlay.drawable_slugs if overlay else frozenset())
+        missing = sorted(
+            slug for slug in detected
+            if slug in inventory and slug not in existing
+        )
+        if not missing:
+            overlay = custom_overlay(storage)
+            return {
+                "ok": True,
+                "changed": False,
+                "updated": [],
+                "revision": overlay.revision if overlay else None,
+                "species_count": overlay.species_count if overlay else 0,
+            }
+        updates = [
+            _download_station_species(base_url, cfg, active, detected[slug][0], detected[slug][1], inventory[slug])
+            for slug in missing
+        ]
+        return _apply_species_updates(storage, updates, render=render)
+
+
+def list_birds(*, root: str | os.PathLike[str] | None = None) -> dict[str, Any]:
+    overlay = custom_overlay(root)
+    if overlay is None:
+        return {"ok": True, "revision": None, "species_count": 0, "pose_count": 0, "species": []}
+    return {
+        "ok": True,
+        "revision": overlay.revision,
+        "species_count": overlay.species_count,
+        "pose_count": overlay.pose_count,
+        "species": overlay.entries(),
+    }
+
+
+def remove_birds(
+    scientific_names: list[str] | None = None,
+    *,
+    remove_all: bool = False,
+    root: str | os.PathLike[str] | None = None,
+    render: Callable[[], None] | None = None,
+) -> dict[str, Any]:
+    names = list(scientific_names or [])
+    if remove_all and names:
+        raise BundleError("cannot combine species names with --all", "invalid_arguments")
+    if not remove_all and not names:
+        raise BundleError("specify at least one species name or --all", "invalid_arguments")
+    target_slugs = {_slug(_check_scientific_name(name)) for name in names}
+    storage = _root(root)
+    with operation_lock(storage):
+        species_map, dims, masks, previous_revision = _load_existing_custom(storage)
+        if not species_map:
+            return {"ok": True, "changed": False, "removed": [], "revision": None, "species_count": 0}
+        if remove_all:
+            removed = [species_map[slug]["scientific_name"] for slug in sorted(species_map)]
+            species_map.clear()
+            dims.clear()
+            masks.clear()
+        else:
+            missing = sorted(slug for slug in target_slugs if slug not in species_map)
+            if missing:
+                raise BundleError(f"custom illustration not found: {', '.join(missing)}", "species_not_found")
+            removed = [species_map[slug]["scientific_name"] for slug in sorted(target_slugs)]
+            for slug in target_slugs:
+                species_map.pop(slug, None)
+            for key in list(dims):
+                if _base_slug(key) in target_slugs:
+                    dims.pop(key, None)
+                    masks.pop(key, None)
+        revision, changed = _commit_custom_species(
+            storage, species_map, dims, masks, previous_revision, render=render
+        )
+        return {
+            "ok": True,
+            "changed": changed,
+            "removed": removed,
+            "revision": revision,
+            "species_count": len(species_map),
+        }
+
+
 class ActiveBundle:
-    def __init__(self, root: Path, reference: dict[str, str], index: dict[str, Any]) -> None:
+    def __init__(
+        self,
+        root: Path,
+        reference: dict[str, str],
+        index: dict[str, Any],
+        overlay: CustomOverlay | None = None,
+    ) -> None:
         self.root = root
         self.reference = reference
         self.index = index
         self.directory = _pack_dir(root, reference)
+        self.overlay = overlay
 
     @property
     def dims_path(self) -> Path:
@@ -2208,8 +3136,16 @@ class ActiveBundle:
         return self.directory / "masks.json"
 
     @property
+    def effective_revision(self) -> str:
+        base_rev = self.reference.get("selection_revision", self.reference["revision"])
+        if self.overlay is None:
+            return base_rev
+        return _effective_revision(base_rev, self.overlay.revision)
+
+    @property
     def drawable_slugs(self) -> frozenset[str]:
-        return frozenset(self.index["assets"])
+        base = frozenset(self.index["assets"])
+        return base if self.overlay is None else base | self.overlay.drawable_slugs
 
     def assets_response(self) -> dict[str, Any]:
         """Return the modern frontend's exact active-geometry contract."""
@@ -2222,19 +3158,29 @@ class ActiveBundle:
             _safe_file(self.directory / "masks.json", TABLE_MAX),
             "installed masks",
         )
+        species_count = len(index["assets"])
+        pose_count = sum(len(poses) for poses in index["assets"].values())
+        content_revision = self.reference.get("selection_revision", self.reference["revision"])
+        selection_revision = self.reference.get("selection_revision")
+        if self.overlay is not None:
+            dimensions, masks, species_count, pose_count = self.overlay.merge_tables(dimensions, masks)
+            content_revision = self.effective_revision
+            selection_revision = content_revision
+        active_meta: dict[str, Any] = {
+            "id": self.reference["id"],
+            "version": self.reference["version"],
+            "revision": self.reference["revision"],
+            "included": False,
+            "name": self.reference["name"],
+            "content_revision": content_revision,
+            "species_count": species_count,
+            "pose_count": pose_count,
+        }
+        if selection_revision is not None:
+            active_meta["selection_revision"] = selection_revision
         return {
             "ok": True,
-            "active": {
-                "id": self.reference["id"],
-                "version": self.reference["version"],
-                "revision": self.reference["revision"],
-                "included": False,
-                "name": self.reference["name"],
-                "content_revision": self.reference.get("selection_revision", self.reference["revision"]),
-                **({"selection_revision": self.reference["selection_revision"]} if "selection_revision" in self.reference else {}),
-                "species_count": len(index["assets"]),
-                "pose_count": sum(len(poses) for poses in index["assets"].values()),
-            },
+            "active": active_meta,
             "dims": dimensions,
             "masks": masks,
         }
@@ -2242,9 +3188,11 @@ class ActiveBundle:
     def resolve(self, scientific_name: str, pose: str) -> Path | None:
         if not isinstance(scientific_name, str) or pose not in ALL_POSES:
             return None
+        if self.overlay is not None and self.overlay.has_species(scientific_name):
+            return self.overlay.resolve(scientific_name, pose)
         choices = self.index["assets"].get(_slug(scientific_name), {})
-        item = choices.get(pose) or choices.get("variant-2" if pose == "flight" else "variant-1" if pose == "perched" else pose)
-        if not isinstance(item, dict):
+        item = _resolve_pose_item(choices, pose)
+        if item is None:
             return None
         digest = _checked_hash(item.get("sha256"))
         size = item.get("bytes")
@@ -2265,7 +3213,8 @@ def active_bundle(root: str | os.PathLike[str] | None = None) -> ActiveBundle | 
     if state["active"] is None:
         return None
     index = _validate_install(storage, state["active"], verify_hashes=False)
-    return ActiveBundle(storage, state["active"], index)
+    overlay = custom_overlay(storage)
+    return ActiveBundle(storage, state["active"], index, overlay=overlay)
 
 
 def _render_callback(config_path: Path | None = None) -> None:
@@ -2300,26 +3249,174 @@ def _render_callback(config_path: Path | None = None) -> None:
         raise BundleError("frame renderer returned an error", "render_failed")
 
 
-def main() -> int:
+def _parse_add_poses(arguments: argparse.Namespace) -> dict[str, str]:
+    poses: dict[str, str] = {}
+    positional = list(arguments.pngs or [])
+    if arguments.variants and (positional or arguments.perched or arguments.flight):
+        raise BundleError("cannot mix --variant with perched/flight PNG arguments", "invalid_arguments")
+    if arguments.variants:
+        for spec in arguments.variants:
+            number_text, sep, file_path = spec.partition("=")
+            if not sep or not number_text.isdigit() or not 1 <= int(number_text) <= 32 or not file_path:
+                raise BundleError("each --variant must be N=PATH with N from 1 through 32", "invalid_arguments")
+            pose_id = f"variant-{int(number_text)}"
+            if pose_id in poses:
+                raise BundleError(f"duplicate pose: {pose_id}", "invalid_arguments")
+            poses[pose_id] = file_path
+        return poses
+    if len(positional) > 2:
+        raise BundleError("pass at most two positional PNGs (perched and optional flight)", "invalid_arguments")
+    if positional:
+        if arguments.perched:
+            raise BundleError("cannot pass both a positional perched PNG and --perched", "invalid_arguments")
+        poses["perched"] = positional[0]
+        if len(positional) == 2:
+            if arguments.flight:
+                raise BundleError("cannot pass both a positional flight PNG and --flight", "invalid_arguments")
+            poses["flight"] = positional[1]
+    if arguments.perched:
+        poses["perched"] = arguments.perched
+    if arguments.flight:
+        poses["flight"] = arguments.flight
+    if not poses:
+        raise BundleError("provide at least one PNG illustration", "invalid_arguments")
+    return poses
+
+
+def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+
     use_parser = commands.add_parser("use")
     use_parser.add_argument("selector", nargs="+")
     use_parser.add_argument("--all-species", action="store_true", help="install every bird in the selected bundle")
     use_parser.add_argument("--no-render", action="store_true", help=argparse.SUPPRESS)
     use_parser.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
+
     rollback_parser = commands.add_parser("rollback")
     rollback_parser.add_argument("--no-render", action="store_true", help=argparse.SUPPRESS)
     rollback_parser.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
+
+    bird_parser = commands.add_parser("bird", help="manage custom single-bird illustrations on this frame")
+    bird_commands = bird_parser.add_subparsers(dest="bird_command", required=True)
+
+    add_parser = bird_commands.add_parser("add", help="add one bird from local PNG cutout(s)")
+    add_parser.add_argument("scientific_name")
+    add_parser.add_argument("pngs", nargs="*", help="perched PNG and optional flight PNG")
+    add_parser.add_argument("--perched", help="perched PNG path")
+    add_parser.add_argument("--flight", help="flight PNG path")
+    add_parser.add_argument("--variant", dest="variants", action="append", help="numbered pose as N=PATH")
+    add_parser.add_argument("--common-name", default="", help="optional common name")
+    add_parser.add_argument("--no-render", action="store_true", help=argparse.SUPPRESS)
+    add_parser.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
+
+    import_parser = bird_commands.add_parser("import", help="import single-bird illustration ZIP exported from birdnet")
+    import_parser.add_argument("archive", help="path to exported illustration ZIP")
+    import_parser.add_argument("--no-render", action="store_true", help=argparse.SUPPRESS)
+    import_parser.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
+
+    pull_parser = bird_commands.add_parser("pull", help="pull specific bird illustration(s) from the paired station")
+    pull_parser.add_argument("species", nargs="+", help="scientific name(s) to pull")
+    pull_parser.add_argument("--station-url", help="override station base_url from config.toml")
+    pull_parser.add_argument("--no-render", action="store_true", help=argparse.SUPPRESS)
+    pull_parser.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
+
+    sync_parser = bird_commands.add_parser("sync", help="pull missing illustrations for detected species from the paired station")
+    sync_parser.add_argument("--station-url", help="override station base_url from config.toml")
+    sync_parser.add_argument("--no-render", action="store_true", help=argparse.SUPPRESS)
+    sync_parser.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
+
+    list_parser = bird_commands.add_parser("list", help="list custom single-bird illustrations installed on this frame")
+    list_parser.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
+
+    remove_parser = bird_commands.add_parser("remove", help="remove custom bird illustration(s)")
+    remove_parser.add_argument("species", nargs="*", help="scientific name(s) to remove")
+    remove_parser.add_argument("--all", dest="remove_all", action="store_true", help="remove all custom illustrations")
+    remove_parser.add_argument("--no-render", action="store_true", help=argparse.SUPPRESS)
+    remove_parser.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
+
+    return parser
+
+
+def _dispatch_bird(
+    arguments: argparse.Namespace,
+    storage: Path,
+    config_path: Path,
+    render: Callable[[], None] | None,
+) -> dict[str, Any]:
+    cmd = arguments.bird_command
+    if cmd == "add":
+        return add_bird(
+            arguments.scientific_name,
+            _parse_add_poses(arguments),
+            common_name=arguments.common_name,
+            root=storage,
+            render=render,
+        )
+    if cmd == "import":
+        return import_bird_zip(arguments.archive, root=storage, render=render)
+    if cmd == "pull":
+        return pull_birds_from_station(
+            arguments.species,
+            station_url=arguments.station_url,
+            config=_load_frame_config(config_path),
+            root=storage,
+            render=render,
+        )
+    if cmd == "sync":
+        return sync_birds_from_station(
+            station_url=arguments.station_url,
+            config=_load_frame_config(config_path),
+            root=storage,
+            render=render,
+        )
+    if cmd == "list":
+        return list_birds(root=storage)
+    return remove_birds(
+        arguments.species,
+        remove_all=arguments.remove_all,
+        root=storage,
+        render=render,
+    )
+
+
+def _print_bird_result(arguments: argparse.Namespace, result: dict[str, Any]) -> None:
+    cmd = arguments.bird_command
+    if cmd == "list":
+        if not result["species"]:
+            print("No custom bird illustrations installed.")
+            return
+        for row in result["species"]:
+            label = f"{row['scientific_name']} ({row['common_name']})" if row["common_name"] else row["scientific_name"]
+            print(f"{label} [{', '.join(row['poses'])}] ({row['source']})")
+        return
+    if cmd == "remove":
+        if not result["changed"]:
+            print("No custom bird illustrations to remove.")
+            return
+        print(f"Removed {len(result['removed'])} custom illustration(s): {', '.join(result['removed'])}.")
+        return
+    if not result["changed"]:
+        print("Custom bird illustrations are already up to date.")
+        return
+    print(f"Added {len(result['updated'])} custom illustration(s): {', '.join(result['updated'])}.")
+
+
+def main() -> int:
+    parser = _build_parser()
     arguments = parser.parse_args()
     try:
         config_path = _frame_config_path()
         storage = _configured_bundle_root(config_path)
-        render = (
-            None
-            if arguments.no_render
-            else lambda: _render_callback(config_path)
-        )
+        no_render = getattr(arguments, "no_render", False)
+        render = None if no_render else lambda: _render_callback(config_path)
+        if arguments.command == "bird":
+            result = _dispatch_bird(arguments, storage, config_path, render)
+            if arguments.json:
+                sys.stdout.buffer.write(_canonical(result))
+            else:
+                _print_bird_result(arguments, result)
+            return 0
         result = (
             use_many(arguments.selector, root=storage, render=render,
                 config=_load_frame_config(config_path), all_species=arguments.all_species)
@@ -2336,6 +3433,9 @@ def main() -> int:
                 else "Now using"
             )
             print(f"{verb} {reference['name']} ({reference['id']}@{reference['version']}).")
+            overlay = custom_overlay(storage)
+            if overlay is not None:
+                print(f"Note: {overlay.species_count} custom illustration(s) remain active; run 'avian-bundle bird list' to review.")
         return 0
     except BundleError as error:
         if arguments.json:
