@@ -10315,6 +10315,72 @@
 
   var educatorState = null;
   var educatorStateRequest = 0;
+  var educatorEditing = null;
+  var educatorPendingState = null;
+  var educatorActionBusy = false;
+  var educatorElapsedTimer = null;
+  var educatorStatusMessage = '';
+  var educatorStatusError = false;
+  var educatorFocusSelector = '';
+  var educatorStartDraft = '';
+  var educatorFolderDraft = '';
+  var educatorFolderComposerOpen = false;
+  var educatorLiveWide = false;
+  var educatorLiveWideQuery = window.matchMedia ? window.matchMedia('(min-width: 901px)') : null;
+  var EDUCATOR_EXPANDED_KEY = 'bird:educatorFoldersExpanded:v2';
+  var educatorExpandedFolders = Object.create(null);
+  var educatorExpandedFoldersLoaded = false;
+  var educatorActionMenuState = null;
+  var educatorMoveState = null;
+  var educatorCaptureArchive = Object.create(null);
+  var educatorCaptureOrder = [];
+  var educatorCapturePage = { total: 0, more: false, next_cursor: null };
+  var educatorCaptureArchiveRevision = null;
+  var educatorOlderBusy = false;
+  var educatorAcceptedSignature = '';
+  var EDUCATOR_COUNT_BATCH_MAX = 8;
+  var EDUCATOR_COUNT_RETRY_MS = 60000;
+  var EDUCATOR_COUNT_CACHE_TTL_MS = 60000;
+  var EDUCATOR_COUNT_UNAVAILABLE_TTL_MS = 5 * 60000;
+  var educatorCountCache = Object.create(null);
+  var educatorCountAttempted = Object.create(null);
+  var educatorCountObserver = null;
+  var educatorCountRoot = null;
+  var educatorCountFallbackHandler = null;
+  var educatorCountFallbackTimer = null;
+  var educatorCountExpiryTimer = null;
+  var educatorCountQueue = Object.create(null);
+  var educatorCountRequest = null;
+  var educatorCountGeneration = 0;
+
+  function validEducatorFolderKey(value) {
+    return validEducatorId(value) && value.indexOf('f_') === 0;
+  }
+  function loadEducatorExpandedFolders() {
+    var expanded = Object.create(null);
+    try {
+      var saved = JSON.parse(readLS(EDUCATOR_EXPANDED_KEY, '[]'));
+      if (!Array.isArray(saved)) return expanded;
+      saved.slice(0, 512).forEach(function (id) {
+        if (validEducatorFolderKey(id)) expanded[id] = true;
+      });
+    } catch (error) { }
+    return expanded;
+  }
+  function authorizeEducatorFolderPreferences() {
+    if (educatorExpandedFoldersLoaded) return;
+    educatorExpandedFolders = loadEducatorExpandedFolders();
+    educatorExpandedFoldersLoaded = true;
+  }
+  function suspendEducatorFolderPreferences() {
+    educatorExpandedFolders = Object.create(null);
+    educatorExpandedFoldersLoaded = false;
+    removeLS(EDUCATOR_EXPANDED_KEY);
+  }
+  function educatorFolderKey(id) {
+    return validEducatorFolderKey(id) ? id : '';
+  }
+  function educatorFolderIsCollapsed(id) {
     return !educatorExpandedFolders[educatorFolderKey(id)];
   }
   function setEducatorFolderCollapsed(id, collapsed) {
